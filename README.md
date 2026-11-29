@@ -16,6 +16,52 @@ ESP32 / M5Stack などの組み込みガジェット（例: Muse Gadget SDK）�
 
 ---
 
+## 動作環境と必要なもの
+
+### 動作環境
+- Windows 10 / 11（同梱の起動ランチャー `.cmd` / `.ps1` は Windows 用）
+- Python 3（ブリッジ本体は標準ライブラリのみで動作し、追加パッケージは不要）
+- ffmpeg（MP3 変換に使用。未導入の Windows 環境では、WSL2 側の ffmpeg を自動で利用します）
+
+### TTS エンジン（バックエンド）
+ブリッジ本体とは別に、音声合成を行う TTS エンジンをどれか 1 つ用意してください。
+
+| バックエンド | 必要なもの | 難易度 |
+|---|---|---|
+| **VOICEVOX**（まず試すならこれ） | VOICEVOX 本体（公式サイトからインストール）。GPU 不要 | ★☆☆ |
+| **Irodori-TTS** | WSL2 上の `Irodori-TTS-Server`。NVIDIA GPU 推奨 | ★★★ |
+| **OpenAI 互換 API** | OpenAI TTS 互換の `/v1/audio/speech` を持つサーバー | ★★☆ |
+
+- VOICEVOX: https://voicevox.hiroshiba.jp/ からインストールし、起動しておくだけでエンジン（`http://127.0.0.1:50021`）が使えます。
+- Irodori-TTS: WSL2 への導入が前提です。Google Colab で試す方法は「実験：Google Colab（L4 / T4 GPU）への一時切替」の節と `colab/` のノートブックを参照してください。
+
+---
+
+## クイックスタート（VOICEVOX で最短に音を出す）
+
+初めての方は、VOICEVOX ルートが一番簡単です（WSL2 も GPU も不要）。
+
+1. **VOICEVOX を起動する**
+   インストールした VOICEVOX を立ち上げておきます（エンジンが自動で起動します）。
+2. **ブリッジを起動する**
+   このフォルダの `start_tts_voicevox.cmd` をダブルクリックします。
+   黒い画面（コンソール）が開いてブリッジが起動します。終了はその画面で `Ctrl + C` です。
+3. **生きているか確認する**
+   別の PowerShell で次を実行し、`"status": "ok"` のような応答が返れば成功です。
+   ```powershell
+   curl.exe -s http://127.0.0.1:8080/health
+   ```
+4. **音声を作ってみる**
+   メモ帳で `test.txt` を新規作成し、「こんにちは、テストです。」と書いて **UTF-8** でこのフォルダに保存します。
+   ```powershell
+   curl.exe -s -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary "@test.txt" http://127.0.0.1:8080/tts -o out.mp3
+   ```
+   `out.mp3` ができていれば成功です。再生して声が出るか確認してください。
+
+声を変えたい場合は `config.json` の `voicevox.speaker`（話者 ID）を変更します。話者 ID は VOICEVOX 側のキャラクター／スタイルに対応します。
+
+---
+
 ## ファイル構成
 | ファイル | 役割 |
 |---|---|
@@ -78,7 +124,23 @@ curl.exe -s -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary "
 
 ---
 
-## 声質カスタマイズ (`config.json`)
+## 設定と声質カスタマイズ (`config.json`)
+
+設定は `config.json` で行います。VOICEVOX を使う場合の最小構成は次の通りです（他のセクションは省略可）。
+
+```json
+{
+  "host": "0.0.0.0",
+  "port": 8080,
+  "backend": "voicevox",
+  "voicevox": {
+    "url": "http://127.0.0.1:50021",
+    "speaker": 0
+  }
+}
+```
+
+### Irodori-TTS の声質カスタマイズ
 `irodori` セクションを編集することで、クライアント側を変更せずに声質や挙動を調整できます。
 - **`voice`**: 参照音声名（デフォルト: `"secretary"`＝WSL2 `~/irodori-tts-server/voices/secretary.wav`）。参照音声＋`caption` のハイブリッド指定で、短文でのハルシネーション抑制と文節間の声質統一を両立できます（参照音声なしは `"none"`）。
 - **`caption`**: VoiceDesign / スタイル制御用の説明文
@@ -87,6 +149,12 @@ curl.exe -s -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary "
 - **`chunking_enabled`**: クライアント側で文分割済みの場合は `false` 推奨
 - **`trim_tail`**: 末尾の余分な無音・発話をトリム（推奨: `true`）
 - **`warmup_on_start`**: 起動時に `warmup_text` を 1 回合成してモデルロードと参照音声エンコードを完了（推奨: `true`）
+
+### 用語メモ
+- **バックエンド**: 実際に音声合成を行う TTS エンジン（VOICEVOX / Irodori-TTS など）のこと。ブリッジはその橋渡し役です。
+- **caption**: Irodori-TTS への「声の説明文」。例：「明るい30代女性の声。秘書のように落ち着いた話し方。」
+- **参照音声**: Irodori-TTS で声質の元にする音声ファイル（WAV）。指定すると声が安定します。
+- **ホットリロード**: サーバーを再起動しなくても、ファイルの変更が次回リクエストから自動で反映されること。
 
 ---
 
@@ -111,4 +179,23 @@ curl.exe -s -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary "
 ---
 
 ## LAN 上のデバイス（M5Stack / ESP32 等）から接続する場合
-Windows ファイアウォールで TCP `8080`（プライベートネットワーク）の受信を許可してください。
+
+同じ Wi-Fi / LAN にいるデバイスから `http://<PCのIPアドレス>:8080/tts` で接続できます。
+
+1. PC の IP アドレスは、PowerShell で `ipconfig` を実行し、「IPv4 アドレス」で確認します。
+2. Windows ファイアウォールで TCP `8080` の受信を許可します。
+   - 「Windows Defender ファイアウォール」→「受信の規則」→「新しい規則」→「ポート」→ TCP / 特定のローカルポート `8080` →「接続を許可する」→ プロファイルは **プライベートのみ** にチェック → 名前は任意（例: LocalTTSBridge）
+3. **注意**: このブリッジに認証機能はありません。家庭内 LAN での利用を前提とし、ポートをインターネットへ公開しないでください。
+
+---
+
+## トラブルシューティング
+
+| 症状 | 確認すること |
+|---|---|
+| `/health` でエラーになる／バックエンドが down と出る | TTS エンジン（VOICEVOX 等）が起動しているか確認してください。ブリッジだけ起動しても音声合成はできません |
+| 「ポート 8080 が使用中」で起動できない | 他のアプリと競合しています。`config.json` の `port` を `8081` などに変え、クライアント側の接続先も合わせてください |
+| `/tts` でエラーになる／MP3 が生成されない | ffmpeg が使えるか確認してください（Windows 未導入の場合は WSL2 側の ffmpeg を自動利用します） |
+| LAN のデバイスから繋がらない | 上記のファイアウォール設定と、PC 側のネットワークが「プライベートネットワーク」になっているかを確認してください |
+| Irodori-TTS の初回応答が遅い／タイムアウトする | 初回はモデル読み込みに時間がかかります。`config.json` の `warmup_on_start: true`（起動時ウォームアップ）を有効にしてください |
+| 数字や英語の読みがおかしい | `pronunciation.json` に `"単語": "ヨミ"` を追加すると、再起動なしで次のリクエストから反映されます |
