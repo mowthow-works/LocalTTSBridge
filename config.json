@@ -1,0 +1,44 @@
+{
+  "host": "0.0.0.0",
+  "port": 8080,
+  "backend": "irodori",
+  "normalize_text": true,
+  "pronunciation_dict": "pronunciation.json",
+  "irodori": {
+    "url": "http://127.0.0.1:8088/v1/audio/speech",
+    "health_url": "http://127.0.0.1:8088/health",
+    "model": "irodori-tts",
+    "voice": "secretary",
+    "caption": "明るい30代女性の声。秘書のように落ち着いた、丁寧で聞き取りやすい話し方。すこしつややかに",
+    "speed": 1.0,
+    "seed": 42,
+    "chunking_enabled": false,
+    "trim_tail": true,
+    "api_key": "",
+    "timeout_sec": 60,
+    "warmup_on_start": true,
+    "warmup_text": "こんにちは。",
+    "warmup_timeout_sec": 300
+  },
+  "voicevox": {
+    "url": "http://127.0.0.1:50021",
+    "speaker": 0,
+    "speed_scale": 1.0,
+    "pitch_scale": 0.0,
+    "intonation_scale": 1.0,
+    "volume_scale": 1.0,
+    "timeout_sec": 30
+  },
+  "openai_compat": {
+    "url": "http://127.0.0.1:8088/v1/audio/speech",
+    "model": "irodori-tts",
+    "voice": "none",
+    "api_key": "",
+    "timeout_sec": 60
+  },
+  "mp3": {
+    "sample_rate": 16000,
+    "channels": 1,
+    "bitrate": "64k"
+  }
+}

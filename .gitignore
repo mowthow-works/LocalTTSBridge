@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+
+# Local backup / test artifacts
+config - *.json
+*.local.json
+*.mp3
+*.wav
+*.log
+.env
