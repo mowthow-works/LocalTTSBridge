@@ -16,6 +16,20 @@ ESP32 / M5Stack などの組み込みガジェット（例: Muse Gadget SDK）�
 
 ---
 
+## 活用例 / 動作デモ
+
+### 1. M5Stack CoreS3 SE からの音声再生（[muse-gadget-sdk-mycustom](https://github.com/mowthow-works/muse-gadget-sdk-mycustom)）
+M5Stack CoreS3 SE から LAN 経由で `LocalTTSBridge` を呼び出し、Muse の返答を日本語音声で再生するデモです。
+
+https://github.com/user-attachments/assets/e44ca4e9-60c0-4f59-bdc6-5e22d21d0a90
+
+### 2. デスクトップマスコットからの音声読み上げ（[desktop-mascot-for-muse](https://github.com/mowthow-works/desktop-mascot-for-muse)）
+デスクトップマスコットの吹き出しテキストを `LocalTTSBridge` へ非同期送信し、音声読み上げするデモです。
+
+https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
+
+---
+
 ## 動作環境と必要なもの
 
 ### 動作環境
