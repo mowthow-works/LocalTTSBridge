@@ -1,5 +1,9 @@
 # LocalTTSBridge
 
+![version](https://img.shields.io/badge/version-v0.1.0-blue)
+![platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 複数のローカル／リモート TTS エンジン（**Irodori-TTS** / **VOICEVOX** / **OpenAI 互換 API**）を 1 つの統一 HTTP API（`POST /tts`）の背後にまとめ、**日本語テキスト正規化（数字・時刻・英語読み変換）**と **軽量 MP3（16 kHz / mono / 64 kbps）変換**を行って返却する汎用 TTS ブリッジサーバーです。
 
 ESP32 / M5Stack などの組み込みガジェット（例: Muse Gadget SDK）から、PC アプリ・Web アプリ・スクリプトまで、クライアント側を特定の TTS エンジンに依存させずに音声合成を利用できます。
@@ -213,3 +217,9 @@ curl.exe -s -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary "
 | LAN のデバイスから繋がらない | 上記のファイアウォール設定と、PC 側のネットワークが「プライベートネットワーク」になっているかを確認してください |
 | Irodori-TTS の初回応答が遅い／タイムアウトする | 初回はモデル読み込みに時間がかかります。`config.json` の `warmup_on_start: true`（起動時ウォームアップ）を有効にしてください |
 | 数字や英語の読みがおかしい | `pronunciation.json` に `"単語": "ヨミ"` を追加すると、再起動なしで次のリクエストから反映されます |
+
+---
+
+## ライセンス
+
+本プロジェクトは [MIT License](LICENSE) のもとで公開されています。
