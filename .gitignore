@@ -11,3 +11,10 @@ config - *.json
 *.wav
 *.log
 .env
+
+# Bundled / fetched third-party binaries
+bin/
+
+# PyInstaller build artifacts
+build/
+dist/

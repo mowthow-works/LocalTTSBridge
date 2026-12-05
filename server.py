@@ -15,6 +15,8 @@ Backends:
 from __future__ import annotations
 
 import argparse
+import array
+import io
 import json
 import os
 import shutil
@@ -24,6 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -31,7 +34,111 @@ from typing import Any
 from text_normalizer import TextNormalizer
 
 
-DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
+APP_VERSION = "0.1.0"
+APP_NAME = "LocalTTSBridge"
+
+
+def get_app_dir() -> Path:
+    """Return the application directory (supports both source checkout and frozen exe)."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def get_user_data_dir() -> Path:
+    """Return the per-user writable data directory (e.g. %APPDATA%\\LocalTTSBridge)."""
+    override = os.environ.get("LOCAL_TTS_BRIDGE_DATA_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            return Path(appdata) / APP_NAME
+        return Path.home() / "AppData" / "Roaming" / APP_NAME
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        return Path(xdg) / APP_NAME
+    return Path.home() / ".config" / APP_NAME
+
+
+DEFAULT_CONFIG_PATH = get_app_dir() / "config.json"
+
+
+def resolve_config_path(
+    explicit_path: Path | None = None,
+    *,
+    app_dir: Path | None = None,
+    user_data_dir: Path | None = None,
+    auto_copy: bool = True,
+) -> tuple[Path, bool]:
+    """Resolve config.json path with priority:
+    1. Explicit --config argument or TTS_CONFIG env var
+    2. User data directory (%APPDATA%\\LocalTTSBridge\\config.json)
+    3. Bundled/local config.json next to server.py (auto-copied to user data dir if enabled)
+
+    Returns (resolved_path, copied_from_template).
+    """
+    if explicit_path is not None:
+        return explicit_path.expanduser().resolve(), False
+
+    env_cfg = os.environ.get("TTS_CONFIG", "").strip()
+    if env_cfg:
+        return Path(env_cfg).expanduser().resolve(), False
+
+    base_app_dir = app_dir if app_dir is not None else get_app_dir()
+    base_user_dir = user_data_dir if user_data_dir is not None else get_user_data_dir()
+
+    user_cfg = base_user_dir / "config.json"
+    if user_cfg.is_file():
+        return user_cfg.resolve(), False
+
+    bundled_cfg = base_app_dir / "config.json"
+    if bundled_cfg.is_file() and auto_copy:
+        try:
+            base_user_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(bundled_cfg, user_cfg)
+            return user_cfg.resolve(), True
+        except OSError as exc:
+            print(
+                f"[tts-bridge] warning: could not copy config template to {user_cfg} ({exc}); "
+                f"falling back to {bundled_cfg}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return bundled_cfg.resolve(), False
+
+    return bundled_cfg.resolve(), False
+
+
+def resolve_pronunciation_path(
+    dict_name: str,
+    config_path: Path,
+    *,
+    app_dir: Path | None = None,
+    user_data_dir: Path | None = None,
+) -> Path:
+    """Resolve pronunciation.json path with priority:
+    1. Absolute path if dict_name is absolute
+    2. Sibling of resolved config_path
+    3. User data directory (%APPDATA%\\LocalTTSBridge\\<dict_name>)
+    4. Bundled/local dictionary next to server.py
+    """
+    p = Path(dict_name).expanduser()
+    if p.is_absolute():
+        return p.resolve()
+
+    base_app_dir = app_dir if app_dir is not None else get_app_dir()
+    base_user_dir = user_data_dir if user_data_dir is not None else get_user_data_dir()
+
+    candidates = [
+        config_path.resolve().parent / p,
+        base_user_dir / p,
+        base_app_dir / p,
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+    return candidates[0].resolve()
 
 
 def _apply_irodori_url(cfg: dict[str, Any], raw_url: str) -> None:
@@ -72,13 +179,80 @@ def load_config(path: Path) -> dict[str, Any]:
     return cfg
 
 
-def wav_to_mp3(wav_bytes: bytes, mp3_cfg: dict[str, Any]) -> bytes:
-    sample_rate = str(mp3_cfg.get("sample_rate", 16000))
-    channels = str(mp3_cfg.get("channels", 1))
-    bitrate = str(mp3_cfg.get("bitrate", "64k"))
+def _parse_bitrate_kbps(raw_bitrate: Any) -> str:
+    s = str(raw_bitrate or "64k").strip().lower()
+    if s.endswith("kbps"):
+        s = s[:-4]
+    elif s.endswith("k"):
+        s = s[:-1]
+    val = int(float(s))
+    return str(val)
+
+
+def _format_lame_resample_khz(sample_rate: int) -> str:
+    return f"{sample_rate / 1000.0:g}"
+
+
+def detect_mp3_encoder(app_dir: Path | None = None) -> tuple[str | None, str | None]:
+    """Detect available MP3 encoder in priority order:
+    1. Bundled lame.exe (bin/lame.exe or lame.exe next to server.py)
+    2. System lame on PATH
+    3. System ffmpeg on PATH
+    4. WSL2 ffmpeg (Windows fallback)
+
+    Returns (encoder_name, executable_path_or_marker).
+    """
+    base_app_dir = app_dir if app_dir is not None else get_app_dir()
+    exe_names = ("lame.exe", "lame") if os.name == "nt" else ("lame",)
+    for sub in ("bin", ""):
+        for name in exe_names:
+            cand = (base_app_dir / sub / name) if sub else (base_app_dir / name)
+            if cand.is_file():
+                return "bundled-lame", str(cand.resolve())
+
+    sys_lame = shutil.which("lame")
+    if sys_lame:
+        return "lame", sys_lame
+
+    sys_ffmpeg = shutil.which("ffmpeg")
+    if sys_ffmpeg:
+        return "ffmpeg", sys_ffmpeg
+
+    if os.name == "nt" and shutil.which("wsl"):
+        return "wsl-ffmpeg", "wsl"
+
+    return None, None
+
+
+def _build_encoder_command(
+    encoder_name: str,
+    executable: str,
+    mp3_cfg: dict[str, Any],
+) -> list[str]:
+    sample_rate = int(mp3_cfg.get("sample_rate", 16000))
+    channels = int(mp3_cfg.get("channels", 1))
+    bitrate_raw = str(mp3_cfg.get("bitrate", "64k"))
+
+    if encoder_name in ("bundled-lame", "lame"):
+        bitrate_kbps = _parse_bitrate_kbps(bitrate_raw)
+        mode = "m" if channels == 1 else "j"
+        return [
+            executable,
+            "--silent",
+            "-t",
+            "--cbr",
+            "-b",
+            bitrate_kbps,
+            "--resample",
+            _format_lame_resample_khz(sample_rate),
+            "-m",
+            mode,
+            "-",
+            "-",
+        ]
 
     ffmpeg_args = [
-        "ffmpeg",
+        executable if encoder_name == "ffmpeg" else "ffmpeg",
         "-hide_banner",
         "-loglevel",
         "error",
@@ -87,11 +261,11 @@ def wav_to_mp3(wav_bytes: bytes, mp3_cfg: dict[str, Any]) -> bytes:
         "-i",
         "pipe:0",
         "-ar",
-        sample_rate,
+        str(sample_rate),
         "-ac",
-        channels,
+        str(channels),
         "-b:a",
-        bitrate,
+        bitrate_raw,
         "-write_xing",
         "0",
         "-id3v2_version",
@@ -100,17 +274,93 @@ def wav_to_mp3(wav_bytes: bytes, mp3_cfg: dict[str, Any]) -> bytes:
         "mp3",
         "pipe:1",
     ]
-    if shutil.which("ffmpeg"):
-        cmd = ffmpeg_args
-    elif os.name == "nt" and shutil.which("wsl"):
-        cmd = ["wsl", "--"] + ffmpeg_args
-    else:
-        raise RuntimeError("ffmpeg not found (neither native PATH nor WSL2)")
+    if encoder_name == "wsl-ffmpeg":
+        return ["wsl", "--"] + ffmpeg_args
+    return ffmpeg_args
 
-    proc = subprocess.run(cmd, input=wav_bytes, capture_output=True, timeout=30)
+
+def get_effective_volume(cfg: dict[str, Any]) -> float:
+    """Resolve unified output volume (0.0 - 2.0), falling back to legacy voicevox.volume_scale."""
+    raw = cfg.get("volume")
+    if raw is None:
+        raw = cfg.get("voicevox", {}).get("volume_scale", 1.0)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 1.0
+    return max(0.0, min(2.0, val))
+
+
+def apply_wav_gain(wav_bytes: bytes, gain: float) -> bytes:
+    """Apply linear gain to 16-bit PCM WAV bytes with [-32768, 32767] clamping.
+
+    Safely returns the input unchanged if gain is ~1.0, input is not a valid WAV,
+    or sample width is not 16-bit PCM.
+    """
+    if abs(gain - 1.0) < 1e-6:
+        return wav_bytes
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            params = wf.getparams()
+            if params.sampwidth != 2:
+                return wav_bytes
+            raw_frames = wf.readframes(params.nframes)
+    except Exception:
+        return wav_bytes
+
+    samples = array.array("h")
+    samples.frombytes(raw_frames)
+    if sys.byteorder == "big":
+        samples.byteswap()
+
+    if gain <= 0.0:
+        scaled = array.array("h", [0] * len(samples))
+    else:
+        scaled = array.array(
+            "h",
+            (
+                32767 if (v := int(round(s * gain))) > 32767 else (-32768 if v < -32768 else v)
+                for s in samples
+            ),
+        )
+
+    if sys.byteorder == "big":
+        scaled.byteswap()
+
+    out = io.BytesIO()
+    with wave.open(out, "wb") as wf:
+        wf.setparams(params)
+        wf.writeframes(scaled.tobytes())
+    return out.getvalue()
+
+
+def wav_to_mp3(
+    wav_bytes: bytes,
+    mp3_cfg: dict[str, Any],
+    *,
+    volume: float = 1.0,
+    app_dir: Path | None = None,
+) -> bytes:
+    encoder_name, executable = detect_mp3_encoder(app_dir=app_dir)
+    if encoder_name is None or executable is None:
+        raise RuntimeError(
+            "MP3 encoder not found (checked bundled bin/lame.exe, PATH lame, PATH ffmpeg, WSL2 ffmpeg). "
+            "Run 'powershell -ExecutionPolicy Bypass -File scripts/fetch_lame.ps1' to install bin/lame.exe."
+        )
+
+    wav_in = apply_wav_gain(wav_bytes, volume)
+    cmd = _build_encoder_command(encoder_name, executable, mp3_cfg)
+    run_kwargs: dict[str, Any] = {
+        "input": wav_in,
+        "capture_output": True,
+        "timeout": 30,
+    }
+    if os.name == "nt":
+        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    proc = subprocess.run(cmd, **run_kwargs)
     if proc.returncode != 0 or not proc.stdout:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"ffmpeg WAV->MP3 failed (rc={proc.returncode}): {err}")
+        raise RuntimeError(f"{encoder_name} WAV->MP3 failed (rc={proc.returncode}): {err}")
     return proc.stdout
 
 
@@ -128,7 +378,8 @@ def synth_voicevox(text: str, cfg: dict[str, Any], speaker_override: int | None 
     query["speedScale"] = float(vv.get("speed_scale", 1.0))
     query["pitchScale"] = float(vv.get("pitch_scale", 0.0))
     query["intonationScale"] = float(vv.get("intonation_scale", 1.0))
-    query["volumeScale"] = float(vv.get("volume_scale", 1.0))
+    # Keep engine-side volumeScale at 1.0 to avoid double-applying gain with post-WAV gain
+    query["volumeScale"] = 1.0
 
     s_url = f"{base_url}/synthesis?speaker={speaker}"
     body = json.dumps(query, ensure_ascii=False).encode("utf-8")
@@ -141,7 +392,7 @@ def synth_voicevox(text: str, cfg: dict[str, Any], speaker_override: int | None 
     with urllib.request.urlopen(req2, timeout=timeout) as resp:
         wav_bytes = resp.read()
 
-    return wav_to_mp3(wav_bytes, cfg.get("mp3", {}))
+    return wav_to_mp3(wav_bytes, cfg.get("mp3", {}), volume=get_effective_volume(cfg))
 
 
 def synth_irodori(
@@ -196,7 +447,7 @@ def synth_irodori(
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         wav_bytes = resp.read()
 
-    return wav_to_mp3(wav_bytes, cfg.get("mp3", {}))
+    return wav_to_mp3(wav_bytes, cfg.get("mp3", {}), volume=get_effective_volume(cfg))
 
 
 def synth_openai_compat(text: str, cfg: dict[str, Any]) -> bytes:
@@ -244,7 +495,14 @@ def run_warmup(cfg: dict[str, Any]) -> None:
         print(f"[tts-bridge] warmup failed (continuing): {exc}", file=sys.stderr, flush=True)
 
 
-def make_handler(cfg: dict[str, Any], normalizer: TextNormalizer | None = None):
+def make_handler(
+    cfg: dict[str, Any],
+    normalizer: TextNormalizer | None = None,
+    *,
+    config_path: Path | None = None,
+    pronunciation_path: Path | None = None,
+    on_voicevox_unavailable=None,
+):
     class TTSHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -263,10 +521,15 @@ def make_handler(cfg: dict[str, Any], normalizer: TextNormalizer | None = None):
                 self._send_json(404, {"error": "not_found"})
                 return
             backend = cfg.get("backend", "voicevox")
+            encoder_name, _ = detect_mp3_encoder()
             info: dict[str, Any] = {
                 "status": "ok",
+                "version": APP_VERSION,
                 "backend": backend,
                 "mp3": cfg.get("mp3", {}),
+                "mp3_encoder": encoder_name,
+                "config_path": str(config_path) if config_path is not None else None,
+                "pronunciation_path": str(pronunciation_path) if pronunciation_path is not None else None,
             }
             if backend == "voicevox":
                 vv = cfg["voicevox"]
@@ -342,7 +605,13 @@ def make_handler(cfg: dict[str, Any], normalizer: TextNormalizer | None = None):
                     self.log_message("TTS normalized: %r -> %r", text, synth_text)
             try:
                 if backend == "voicevox":
-                    mp3_bytes = synth_voicevox(synth_text, cfg, speaker_override=speaker_override)
+                    try:
+                        mp3_bytes = synth_voicevox(synth_text, cfg, speaker_override=speaker_override)
+                    except urllib.error.URLError:
+                        if on_voicevox_unavailable is not None and on_voicevox_unavailable():
+                            mp3_bytes = synth_voicevox(synth_text, cfg, speaker_override=speaker_override)
+                        else:
+                            raise
                 elif backend == "irodori":
                     mp3_bytes = synth_irodori(synth_text, cfg)
                 elif backend == "openai_compat":
@@ -375,7 +644,12 @@ def make_handler(cfg: dict[str, Any], normalizer: TextNormalizer | None = None):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="LocalTTSBridge: local common TTS bridge server")
-    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="Path to config.json")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to config.json (default: %APPDATA%\\LocalTTSBridge\\config.json or bundled config.json)",
+    )
     parser.add_argument("--host", type=str, default=None, help="Bind host override")
     parser.add_argument("--port", type=int, default=None, help="Bind port override")
     parser.add_argument("--backend", type=str, default=None, help="Backend override (irodori / voicevox / openai_compat)")
@@ -386,7 +660,15 @@ def main() -> None:
     parser.add_argument("--no-warmup", action="store_true", help="Skip startup warmup request")
     args = parser.parse_args()
 
-    cfg = load_config(args.config)
+    config_path, copied_template = resolve_config_path(args.config)
+    if copied_template:
+        print(
+            f"[tts-bridge] initialized user config from template: {config_path}",
+            flush=True,
+        )
+    print(f"[tts-bridge] config: {config_path}", flush=True)
+
+    cfg = load_config(config_path)
     if args.host:
         cfg["host"] = args.host
     if args.port:
@@ -404,17 +686,32 @@ def main() -> None:
     if args.no_warmup:
         cfg.setdefault("irodori", {})["warmup_on_start"] = False
 
+    encoder_name, encoder_exec = detect_mp3_encoder()
+    print(
+        f"[tts-bridge] mp3_encoder: {encoder_name or 'none'}"
+        + (f" ({encoder_exec})" if encoder_exec else ""),
+        flush=True,
+    )
+
     run_warmup(cfg)
 
     dict_name = cfg.get("pronunciation_dict") or "pronunciation.json"
-    dict_path = Path(dict_name)
-    if not dict_path.is_absolute():
-        dict_path = args.config.resolve().parent / dict_path
+    dict_path = resolve_pronunciation_path(dict_name, config_path)
     normalizer = TextNormalizer(dict_path) if cfg.get("normalize_text", True) else None
+    if normalizer is not None:
+        print(f"[tts-bridge] pronunciation_dict: {dict_path}", flush=True)
 
     host = cfg.get("host", "0.0.0.0")
     port = int(cfg.get("port", 8080))
-    httpd = ThreadingHTTPServer((host, port), make_handler(cfg, normalizer=normalizer))
+    httpd = ThreadingHTTPServer(
+        (host, port),
+        make_handler(
+            cfg,
+            normalizer=normalizer,
+            config_path=config_path,
+            pronunciation_path=dict_path if normalizer is not None else None,
+        ),
+    )
     backend = cfg.get("backend")
     if backend == "irodori":
         detail = f"voice={cfg.get('irodori', {}).get('voice')}, caption={cfg.get('irodori', {}).get('caption', '')[:24]}"
