@@ -126,7 +126,7 @@ M5Stack CoreS3 SE から LAN 経由で `LocalTTSBridge` を呼び出し、Muse �
 | **OpenAI 互換 API** | OpenAI TTS 互換の `/v1/audio/speech` を持つサーバー | ★★☆ |
 
 - VOICEVOX: [voicevox.hiroshiba.jp](https://voicevox.hiroshiba.jp/) からインストールすれば、エンジン（`http://127.0.0.1:50021`）をブリッジが自動起動できます（エディタを起動しておく必要はありません）。
-- Irodori-TTS: WSL2 への導入が前提です（上級者向け・手動セットアップ）。GPU 自動判定つきの導入ウィザードは v0.2.0 で対応予定です。Google Colab で試す方法は「実験：Google Colab（L4 / T4 GPU）への一時切替」の節と `colab/` のノートブックを参照してください。
+- Irodori-TTS: WSL2 への導入が前提です（上級者向け・手動セットアップは「Irodori-TTS の手動セットアップ（WSL2・上級者向け）」の節を参照してください）。GPU 自動判定つきの導入ウィザードは v0.2.0 で対応予定です。Google Colab で試す方法は「実験：Google Colab（L4 / T4 GPU）への一時切替」の節と `colab/` のノートブックを参照してください。
 
 ---
 
@@ -304,6 +304,64 @@ VOICEVOX を使う場合の最小構成は次の通りです（他のセクシ�
   ```
   python -m unittest discover -v
   ```
+
+---
+
+## Irodori-TTS の手動セットアップ（WSL2・上級者向け）
+
+<details>
+<summary>Irodori-TTS を WSL2 に手動セットアップする（上級者向け）</summary>
+
+前提: WSL2（Ubuntu）・NVIDIA GPU ドライバ・パッケージマネージャ `uv`（`~/.local/bin/uv`）が導入済みであること。
+
+1. **リポジトリの取得と環境構築（WSL2 内）**
+
+   ```bash
+   git clone https://github.com/Aratako/Irodori-TTS-Server.git ~/irodori-tts-server
+   cd ~/irodori-tts-server
+   uv sync --extra cu128
+   ```
+
+2. **`.env` の作成（VRAM 4GB 級 GPU 向けの設定例）**
+
+   GTX 1650 など VRAM 4GB クラスの GPU で OOM を避けて安定動作させる場合の `~/irodori-tts-server/.env` 設定例です。VRAM に余裕のある GPU をお使いの場合は、上流リポジトリ（[Aratako/Irodori-TTS-Server](https://github.com/Aratako/Irodori-TTS-Server)）の既定設定を参照してください。
+
+   ```env
+   IRODORI_HOST=0.0.0.0
+   IRODORI_PORT=8088
+   IRODORI_HF_CHECKPOINT=Aratako/Irodori-TTS-v4.1-Small-MF
+   IRODORI_CODEC_REPO=Aratako/Semantic-DACVAE-Japanese-32dim
+   IRODORI_MODEL_NAME=irodori-tts
+   IRODORI_MODEL_DEVICE=cuda
+   IRODORI_CODEC_DEVICE=cpu
+   IRODORI_MODEL_PRECISION=bf16
+   IRODORI_CODEC_PRECISION=fp32
+   IRODORI_COMPILE_MODEL=false
+   IRODORI_PRELOAD=false
+   IRODORI_ALLOW_NO_REF_VOICE=true
+   IRODORI_DEFAULT_RESPONSE_FORMAT=wav
+   IRODORI_EMPTY_CACHE_INTERVAL=5
+   ```
+
+3. **参照音声の配置（任意・推奨）**
+
+   5〜10 秒程度のクリーンな WAV ファイル（例: `secretary.wav`）を `~/irodori-tts-server/voices/` に配置すると、`config.json` の `irodori.voice` にファイル名（拡張子なし）を指定して声質を安定させられます。
+
+4. **サーバー起動とヘルスチェック**
+
+   ```bash
+   # WSL2 内で起動
+   cd ~/irodori-tts-server
+   PYTHONUNBUFFERED=1 ~/.local/bin/uv run --no-sync python -m irodori_openai_tts --host 0.0.0.0 --port 8088
+   ```
+
+   Windows 側の PowerShell から次が応答すれば準備完了です：
+
+   ```powershell
+   curl.exe -s http://127.0.0.1:8088/health
+   ```
+
+</details>
 
 ---
 
