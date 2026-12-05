@@ -1,0 +1,34 @@
+THIRD-PARTY SOFTWARE LICENSES
+=============================
+
+LocalTTSBridge itself is licensed under the MIT License (see LICENSE).
+When distributed with bundled third-party binaries, the following notices apply.
+
+-------------------------------------------------------------------------------
+LAME (LAME Ain't an MP3 Encoder)
+-------------------------------------------------------------------------------
+Version:      3.100.1 (Windows x64 binary, invoked as an independent executable)
+License:      GNU Lesser General Public License v2.0 or later (LGPL-2.0-or-later)
+Project URL:  https://lame.sourceforge.io/
+Source Code:  https://sourceforge.net/projects/lame/files/lame/3.100/
+Binary Build: https://www.rarewares.org/mp3-lame-bundle.php
+              (https://www.rarewares.org/files/mp3/lame3.100.1-x64.zip)
+
+Copyright (c) 1999-2017 The LAME Project.
+
+LAME is free software; you can redistribute it and/or modify it under the terms
+of the GNU Lesser General Public License as published by the Free Software
+Foundation; either version 2 of the License, or (at your option) any later
+version.
+
+LAME is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
+PURPOSE. See the GNU Lesser General Public License for more details.
+
+You should have received a copy of the GNU Lesser General Public License along
+with LAME; if not, see <https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html>.
+
+Source code for LAME 3.100 is publicly available from the official SourceForge
+repository listed above. LocalTTSBridge invokes `lame.exe` as a separate
+external process over stdin/stdout pipes and does not statically or dynamically
+link against LAME libraries.

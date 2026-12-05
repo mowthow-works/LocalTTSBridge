@@ -14,7 +14,7 @@ ESP32 / M5Stack などの組み込みガジェット（例: Muse Gadget SDK）�
 - **日本語読み上げ正規化 (`text_normalizer.py` + `pronunciation.json`)**:
   - 時刻（`14:30`）・日付（`2026/11/29`）・助数詞・単位（`%`, `℃`, `GB` 等）・数値の音便を自然な日本語読みへ自動変換
   - 英単語・略語をカタカナ変換（`pronunciation.json` は編集・保存するだけでブリッジ再起動なしに自動反映）
-- **ストリーム連結対応 MP3 出力**: `ffmpeg`（未導入の Windows 環境では WSL2 の `ffmpeg` を自動利用）により `-write_xing 0 -id3v2_version 0` 付きで純粋な MP3 フレームを生成し、複数文節を連結再生しても境界ノイズが発生しない
+- **ストリーム連結対応 MP3 出力**: 同梱 `bin/lame.exe`（`-t --cbr` で Xing/ID3 ヘッダなしの純粋な MP3 フレームを生成）を優先利用し、未配置時はシステム `lame` → システム `ffmpeg` → WSL2 `ffmpeg` へ自動フォールバック。複数文節を連結再生しても境界ノイズが発生しない
 - **起動時ウォームアップ**: Irodori-TTS の初回モデルロード遅延によるクライアント側タイムアウトを防止
 - **リモート切替対応**: ローカル（WSL2）をデフォルトとしつつ、Google Colab（L4 / T4 GPU）上の `Irodori-TTS-Server` 等へ `-IrodoriUrl` だけで一時切替可能
 
@@ -39,7 +39,10 @@ https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
 ### 動作環境
 - Windows 10 / 11（同梱の起動ランチャー `.cmd` / `.ps1` は Windows 用）
 - Python 3（ブリッジ本体は標準ライブラリのみで動作し、追加パッケージは不要）
-- ffmpeg（MP3 変換に使用。未導入の Windows 環境では、WSL2 側の ffmpeg を自動で利用します）
+- MP3 エンコーダ: Windows 単体で完結動作させる場合は、以下のコマンドで `bin/lame.exe`（LAME 3.100.1 / SHA256 検証付き）を取得してください（未配置時はシステム `lame` → システム `ffmpeg` → WSL2 `ffmpeg` の順に自動フォールバックします）。
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File scripts/fetch_lame.ps1
+  ```
 
 ### TTS エンジン（バックエンド）
 ブリッジ本体とは別に、音声合成を行う TTS エンジンをどれか 1 つ用意してください。
@@ -87,6 +90,9 @@ https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
 | `text_normalizer.py` | 数字・時刻・日付・助数詞・英語・マークダウンの日本語読み正規化 |
 | `pronunciation.json` | ユーザー読み辞書（ホットリロード対応） |
 | `test_text_normalizer.py` | `text_normalizer.py` の単体テスト |
+| `test_server.py` | MP3 バイトレベル検証・ユーザー領域設定・`/health` の単体テスト |
+| `scripts/fetch_lame.ps1` | Windows 用 `bin/lame.exe`（LAME 3.100.1）の SHA256 検証付き取得スクリプト |
+| `THIRD_PARTY_LICENSES.txt` | 同梱・取得するサードパーティバイナリ（LAME）のライセンス表記 |
 | `config.json` | ホスト・ポート・バックエンド・声質・MP3 出力設定 |
 | `start_tts.ps1` | バックエンド（WSL2）＋ブリッジのワンショット起動・終了スクリプト |
 | `start_tts.cmd` / `start_tts_irodori.cmd` / `start_tts_voicevox.cmd` | エクスプローラーからダブルクリック起動できるランチャー |
@@ -129,7 +135,8 @@ python server.py --backend voicevox --speaker 3
 ## HTTP API
 
 ### `GET /health`
-ブリッジおよび接続先バックエンドの稼働状態を JSON で返します。
+ブリッジおよび接続先バックエンドの稼働状態と診断情報（`version`・`mp3_encoder`・`config_path`・`pronunciation_path` 等）を JSON で返します。エンコーダが未検出の場合は `mp3_encoder` が `null` になります。
+> **注意**: `/health` はローカル環境（`127.0.0.1` 等）での利用・トラブルシュートを前提とした診断エンドポイントです（応答にローカルの設定ファイルパスが含まれます）。
 ```powershell
 curl.exe -s http://127.0.0.1:8080/health
 ```
@@ -144,7 +151,14 @@ curl.exe -s -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary "
 
 ## 設定と声質カスタマイズ (`config.json`)
 
-設定は `config.json` で行います。VOICEVOX を使う場合の最小構成は次の通りです（他のセクションは省略可）。
+設定ファイルは以下の優先順位で探索され、起動ログに実際に読み込んだパスが出力されます。
+1. `--config` 引数 または環境変数 `TTS_CONFIG` で明示指定されたパス
+2. ユーザーデータ領域（`%APPDATA%\LocalTTSBridge\config.json`、環境変数 `LOCAL_TTS_BRIDGE_DATA_DIR` で変更可）
+3. スクリプト隣の `config.json`（ユーザーデータ領域に未作成の場合、初回起動時にテンプレートとして自動コピーしてログ出力します）
+
+> **開発者向け**: リポジトリ直下の `config.json` を編集して動作確認する場合は、`%APPDATA%` 側の既存設定より優先させるため `python server.py --config config.json` のように `--config` を明示指定してください。
+
+VOICEVOX を使う場合の最小構成は次の通りです（他のセクションは省略可）。
 
 ```json
 {
@@ -178,10 +192,10 @@ curl.exe -s -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary "
 
 ## 数字・英語の読み上げ正規化 (`pronunciation.json`)
 `config.json` で `"normalize_text": true` が有効な場合、TTS エンジン送信前に `text_normalizer.py` が数字・時刻・日付・助数詞・単位・英単語を自然な日本語読みへ変換します。
-- `pronunciation.json` に `"単語": "ヨミ"` を追加・保存すると、再起動なしで次のリクエストから即反映されます。
+- `pronunciation.json` は `config.json` と同じ優先順位（ユーザーデータ領域優先・未配置時は同梱辞書へフォールバック）で解決され、解決済みの実パスを監視して再起動なしで即反映されます。
 - 単体テスト実行:
   ```powershell
-  python test_text_normalizer.py -v
+  python -m unittest discover -v
   ```
 
 ---
@@ -213,7 +227,7 @@ curl.exe -s -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary "
 |---|---|
 | `/health` でエラーになる／バックエンドが down と出る | TTS エンジン（VOICEVOX 等）が起動しているか確認してください。ブリッジだけ起動しても音声合成はできません |
 | 「ポート 8080 が使用中」で起動できない | 他のアプリと競合しています。`config.json` の `port` を `8081` などに変え、クライアント側の接続先も合わせてください |
-| `/tts` でエラーになる／MP3 が生成されない | ffmpeg が使えるか確認してください（Windows 未導入の場合は WSL2 側の ffmpeg を自動利用します） |
+| `/tts` でエラーになる／MP3 が生成されない | `/health` の `mp3_encoder` を確認してください。`null` の場合は `powershell -ExecutionPolicy Bypass -File scripts/fetch_lame.ps1` で `bin/lame.exe` を取得するか、`lame` / `ffmpeg` を導入してください |
 | LAN のデバイスから繋がらない | 上記のファイアウォール設定と、PC 側のネットワークが「プライベートネットワーク」になっているかを確認してください |
 | Irodori-TTS の初回応答が遅い／タイムアウトする | 初回はモデル読み込みに時間がかかります。`config.json` の `warmup_on_start: true`（起動時ウォームアップ）を有効にしてください |
 | 数字や英語の読みがおかしい | `pronunciation.json` に `"単語": "ヨミ"` を追加すると、再起動なしで次のリクエストから反映されます |
@@ -225,6 +239,6 @@ curl.exe -s -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary "
 本プロジェクトのソースコードは [MIT License](LICENSE) のもとで公開されています。
 
 ### サードパーティ製品・生成音声に関する注意
-- 本プロジェクトは各 TTS エンジン（VOICEVOX / Irodori-TTS / OpenAI 互換 API 等）や `ffmpeg` の本体・モデル・音声データを同梱していません。
+- 本プロジェクトのリポジトリには各 TTS エンジン（VOICEVOX / Irodori-TTS / OpenAI 互換 API 等）や `lame` / `ffmpeg` のバイナリ本体・モデル・音声データを同梱していません。`scripts/fetch_lame.ps1` で取得または配布物に同梱する LAME バイナリのライセンス（LGPL）およびソース入手先については [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) を参照してください。
 - 本ブリッジ経由で生成された音声の利用条件・クレジット表記義務等については、接続先の各 TTS エンジンおよび音声モデルのライセンス・利用規約に従ってください。
 - 本書に記載されている製品名・サービス名等は、各社・各開発者の商標または登録商標です。本プロジェクトはこれらの公式プロジェクトではありません。
