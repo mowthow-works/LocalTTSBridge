@@ -36,7 +36,7 @@ Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "startup"; Description: "Windows 起動時に {#MyAppName} を自動起動する"; GroupDescription: "追加オプション:"; Flags: unchecked
+Name: "startup"; Description: "Windows 起動時に {#MyAppName} を自動起動する"; GroupDescription: "追加オプション:"
 Name: "firewall"; Description: "Windows ファイアウォールでポート 8080 を許可する（LAN 公開・M5Stack ガジェット等から使う場合・管理者権限が必要）"; GroupDescription: "追加オプション:"; Flags: unchecked
 
 [Files]

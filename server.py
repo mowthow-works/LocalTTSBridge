@@ -440,6 +440,7 @@ def make_handler(
     *,
     config_path: Path | None = None,
     pronunciation_path: Path | None = None,
+    on_voicevox_unavailable=None,
 ):
     class TTSHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -543,7 +544,13 @@ def make_handler(
                     self.log_message("TTS normalized: %r -> %r", text, synth_text)
             try:
                 if backend == "voicevox":
-                    mp3_bytes = synth_voicevox(synth_text, cfg, speaker_override=speaker_override)
+                    try:
+                        mp3_bytes = synth_voicevox(synth_text, cfg, speaker_override=speaker_override)
+                    except urllib.error.URLError:
+                        if on_voicevox_unavailable is not None and on_voicevox_unavailable():
+                            mp3_bytes = synth_voicevox(synth_text, cfg, speaker_override=speaker_override)
+                        else:
+                            raise
                 elif backend == "irodori":
                     mp3_bytes = synth_irodori(synth_text, cfg)
                 elif backend == "openai_compat":

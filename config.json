@@ -24,6 +24,7 @@
     "url": "http://127.0.0.1:50021",
     "speaker": 0,
     "auto_start": true,
+    "engine_path": "",
     "speed_scale": 1.0,
     "pitch_scale": 0.0,
     "intonation_scale": 1.0,
