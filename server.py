@@ -34,7 +34,7 @@ from typing import Any
 from text_normalizer import TextNormalizer
 
 
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
 APP_NAME = "LocalTTSBridge"
 
 

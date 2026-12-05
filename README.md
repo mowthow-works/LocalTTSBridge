@@ -1,6 +1,6 @@
 # LocalTTSBridge
 
-![version](https://img.shields.io/badge/version-v0.1.0-blue)
+![version](https://img.shields.io/badge/version-v0.2.0-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
@@ -360,6 +360,7 @@ NVIDIA GPU 搭載の Windows PC では、トレイメニューの **「Irodori-T
 - 導入後は `config.json` の `irodori.auto_start: true` により、バックエンドが `irodori` のときにバックグラウンドで自動起動します。
 - 起動前に `http://127.0.0.1:8088/health` を確認し、既に起動中（WSL2 版 Irodori サーバー等）であれば二重起動せず既存サーバーを利用します。
 - インストール途中で失敗・キャンセルした場合は、`%LOCALAPPDATA%\LocalTTSBridge\irodori_server` のクリーンアップを選択できます。
+- なお、`LocalTTSBridge` 本体をアンインストールしても `%LOCALAPPDATA%\LocalTTSBridge\irodori_server`（約 5.1 GB）はユーザーデータ領域として残ります。不要な場合は手動で削除してください。
 
 ### Windows ネイティブ実測値（GTX 1650 4096 MiB / Driver 572.16）
 
