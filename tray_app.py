@@ -28,11 +28,13 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import irodori_setup
 import server
 from text_normalizer import TextNormalizer
 
 
 VOICEVOX_DOWNLOAD_URL = "https://voicevox.hiroshiba.jp/"
+COLAB_GUIDE_URL = "https://github.com/mowthow-works/LocalTTSBridge#実験google-colabl4--t4-gpuへの一時切替"
 SINGLE_INSTANCE_MUTEX_NAME = "Local\\LocalTTSBridge_SingleInstance"
 
 
@@ -163,10 +165,13 @@ class BridgeServerController:
 
         self._lock = threading.Lock()
         self._vv_start_lock = threading.Lock()
+        self._irodori_start_lock = threading.Lock()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._vv_proc: subprocess.Popen | None = None
         self._vv_starting: bool = False
+        self._irodori_proc: subprocess.Popen | None = None
+        self._irodori_starting: bool = False
 
         self.config_path: Path | None = None
         self.pronunciation_path: Path | None = None
@@ -176,6 +181,10 @@ class BridgeServerController:
     @property
     def is_voicevox_starting(self) -> bool:
         return self._vv_starting
+
+    @property
+    def is_irodori_starting(self) -> bool:
+        return self._irodori_starting
 
     def ensure_voicevox_running(self, cfg: dict[str, Any] | None = None, wait_sec: float = 30.0) -> bool:
         """Serialized on-demand / startup launcher for VOICEVOX engine.
@@ -270,6 +279,114 @@ class BridgeServerController:
                 except Exception:
                     pass
 
+    def ensure_irodori_running(self, cfg: dict[str, Any] | None = None, wait_sec: float = 60.0) -> bool:
+        """Serialized on-demand / startup launcher for Windows-native Irodori-TTS-Server.
+
+        - Probes /health first so an already-running server (e.g. WSL2 on port 8088) is never duplicated.
+        - Spawns only if %LOCALAPPDATA%\\LocalTTSBridge\\irodori_server is installed.
+        - Uses DEVNULL stdio to prevent Windows pipe buffer deadlocks during HF model downloads.
+        """
+        target_cfg = cfg if cfg is not None else self.cfg
+        if target_cfg.get("backend") != "irodori":
+            return False
+        ir_cfg = target_cfg.get("irodori", {})
+        if not ir_cfg.get("auto_start", True):
+            return False
+
+        health_base = str(ir_cfg.get("url", "http://127.0.0.1:8088/v1/audio/speech"))
+        with self._irodori_start_lock:
+            # Port conflict guard: if /health is already responding (e.g. WSL2 instance), reuse it.
+            if irodori_setup.probe_irodori_health(health_base, timeout=1.5) is not None:
+                return True
+
+            with self._lock:
+                existing = self._irodori_proc
+            need_spawn = existing is None or existing.poll() is not None
+
+            if need_spawn:
+                installed = irodori_setup.find_irodori_install()
+                if installed is None:
+                    return False
+                _uv_exe, server_dir = installed
+                venv_python = server_dir / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+                log_path = server_dir.parent / "irodori_server.log"
+                log_handle = None
+                try:
+                    log_handle = log_path.open("w", encoding="utf-8", errors="replace")
+                except OSError:
+                    log_handle = None
+                kwargs: dict[str, Any] = {
+                    "cwd": str(server_dir),
+                    "stdout": log_handle if log_handle is not None else subprocess.DEVNULL,
+                    "stderr": subprocess.STDOUT if log_handle is not None else subprocess.DEVNULL,
+                }
+                if os.name == "nt":
+                    kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                print(f"[tts-bridge] auto-starting Windows-native Irodori-TTS: {venv_python}", flush=True)
+                try:
+                    proc = subprocess.Popen(
+                        [str(venv_python), "-m", "irodori_openai_tts"],
+                        **kwargs,
+                    )
+                except Exception as exc:
+                    print(f"[tts-bridge] failed to auto-start Irodori-TTS: {exc}", file=sys.stderr, flush=True)
+                    return False
+                finally:
+                    if log_handle is not None:
+                        log_handle.close()
+                with self._lock:
+                    self._irodori_proc = proc
+            else:
+                proc = existing
+
+            self._irodori_starting = True
+            try:
+                deadline = time.monotonic() + wait_sec
+                while time.monotonic() < deadline:
+                    if proc is not None and proc.poll() is not None:
+                        print(f"[tts-bridge] Irodori-TTS exited early (rc={proc.returncode})", flush=True)
+                        return False
+                    if irodori_setup.probe_irodori_health(health_base, timeout=1.5) is not None:
+                        print("[tts-bridge] Irodori-TTS server is ready.", flush=True)
+                        return True
+                    time.sleep(1.0)
+                print(
+                    "[tts-bridge] Irodori-TTS still starting after timeout; leaving process running.",
+                    flush=True,
+                )
+                return False
+            finally:
+                self._irodori_starting = False
+
+    def _maybe_auto_start_irodori(self, cfg: dict[str, Any]) -> None:
+        """Kick off Windows-native Irodori-TTS auto-start asynchronously when the bridge starts."""
+        if cfg.get("backend") != "irodori":
+            return
+        if not cfg.get("irodori", {}).get("auto_start", True):
+            return
+        threading.Thread(
+            target=self.ensure_irodori_running,
+            args=(cfg, 60.0),
+            name="IrodoriAutoStart",
+            daemon=True,
+        ).start()
+
+    def _stop_managed_irodori(self) -> None:
+        """Terminate ONLY the Irodori-TTS process spawned by this bridge."""
+        with self._lock:
+            proc = self._irodori_proc
+            self._irodori_proc = None
+        if proc is not None and proc.poll() is None:
+            print(f"[tts-bridge] stopping managed Irodori-TTS server (pid={proc.pid})", flush=True)
+            try:
+                proc.terminate()
+                proc.wait(timeout=5.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
     @property
     def is_running(self) -> bool:
         with self._lock:
@@ -323,6 +440,7 @@ class BridgeServerController:
                     config_path=config_path,
                     pronunciation_path=dict_path,
                     on_voicevox_unavailable=lambda: self.ensure_voicevox_running(cfg, wait_sec=30.0),
+                    on_irodori_unavailable=lambda: self.ensure_irodori_running(cfg, wait_sec=60.0),
                 )
                 httpd = ThreadingHTTPServer((host, port), handler_cls)
                 self._httpd = httpd
@@ -342,6 +460,7 @@ class BridgeServerController:
                     flush=True,
                 )
                 self._maybe_auto_start_voicevox(cfg)
+                self._maybe_auto_start_irodori(cfg)
                 return True
             except Exception as exc:
                 self.last_error = str(exc)
@@ -362,6 +481,7 @@ class BridgeServerController:
         if thread is not None and thread.is_alive():
             thread.join(timeout=3.0)
         self._stop_managed_voicevox()
+        self._stop_managed_irodori()
 
     def restart(self) -> bool:
         self.stop()
@@ -634,6 +754,243 @@ def open_settings_dialog(controller: BridgeServerController, on_saved=None) -> N
     root.mainloop()
 
 
+def open_irodori_wizard_dialog(
+    controller: BridgeServerController,
+    on_installed=None,
+) -> None:
+    """Open the GPU-judged Irodori-TTS Windows-native setup wizard (tkinter)."""
+    import tkinter as tk
+    from tkinter import messagebox, scrolledtext, ttk
+
+    elig = irodori_setup.check_irodori_eligibility()
+    already_installed = irodori_setup.find_irodori_install() is not None
+
+    root = tk.Tk()
+    root.title("Irodori-TTS 導入ウィザード (Windows ネイティブ)")
+    root.resizable(True, True)
+    root.geometry("620x480")
+
+    frm = ttk.Frame(root, padding=14)
+    frm.pack(fill="both", expand=True)
+
+    ttk.Label(
+        frm,
+        text="Irodori-TTS (Windows ネイティブ・WSL2 不要) 導入チェック",
+        font=("", 11, "bold"),
+    ).pack(anchor="w", pady=(0, 8))
+
+    info_lines: list[str] = []
+    if elig.gpu is not None:
+        info_lines.append(
+            f"検出 GPU: {elig.gpu.name} / VRAM: {elig.gpu.vram_mib} MiB / "
+            f"ドライバ: {elig.gpu.driver_version} (Compute {elig.gpu.compute_cap})"
+        )
+    else:
+        info_lines.append("検出 GPU: なし（NVIDIA GPU / nvidia-smi 未検出）")
+    info_lines.append(
+        f"インストール先: {irodori_setup.get_irodori_install_dir()} "
+        f"（空き容量: {elig.free_disk_gb:.1f} GB / 必要目安: {irodori_setup.MIN_FREE_DISK_GB:.0f} GB 以上）"
+    )
+    info_lines.append(
+        "現在の導入状態: インストール済み" if already_installed else "現在の導入状態: 未インストール"
+    )
+    ttk.Label(frm, text="\n".join(info_lines), justify="left").pack(anchor="w", pady=(0, 8))
+
+    if not elig.eligible:
+        reason_box = ttk.LabelFrame(frm, text="この PC ではローカル導入できません", padding=10)
+        reason_box.pack(fill="x", pady=(0, 10))
+        ttk.Label(
+            reason_box,
+            text="\n".join(f"・{r}" for r in elig.reasons),
+            foreground="#b00020",
+            justify="left",
+            wraplength=560,
+        ).pack(anchor="w")
+
+        rec_box = ttk.LabelFrame(frm, text="おすすめの代替手段", padding=10)
+        rec_box.pack(fill="x", pady=(0, 10))
+        ttk.Label(rec_box, text=elig.recommendation, justify="left", wraplength=560).pack(anchor="w", pady=(0, 8))
+
+        alt_btns = ttk.Frame(rec_box)
+        alt_btns.pack(anchor="w")
+        ttk.Button(
+            alt_btns,
+            text="VOICEVOX 公式サイトを開く",
+            command=lambda: webbrowser.open(VOICEVOX_DOWNLOAD_URL),
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(
+            alt_btns,
+            text="Google Colab 接続ガイドを開く",
+            command=lambda: webbrowser.open(COLAB_GUIDE_URL),
+        ).pack(side="left")
+
+        ttk.Button(frm, text="閉じる", command=root.destroy).pack(anchor="e", pady=(10, 0))
+        root.mainloop()
+        return
+
+    # Eligible PC UI
+    ttk.Label(frm, text=elig.recommendation, foreground="#0a662a", wraplength=580, justify="left").pack(
+        anchor="w", pady=(0, 4)
+    )
+    ttk.Label(
+        frm,
+        text="※ 初回導入時は約 5〜6GB のダウンロード（約 10 分）と、初回発話時に約 2〜3GB のモデル取得が行われます。",
+        foreground="#555555",
+        wraplength=580,
+        justify="left",
+    ).pack(anchor="w", pady=(0, 8))
+
+    stage_var = tk.StringVar(
+        value="「インストール開始」を押すと自動で環境を構築します。"
+        if not already_installed
+        else "既にインストール済みです。再インストールする場合はボタンを押してください。"
+    )
+    ttk.Label(frm, textvariable=stage_var, font=("", 9, "bold")).pack(anchor="w", pady=(0, 4))
+
+    log_box = scrolledtext.ScrolledText(frm, height=13, state="disabled", font=("Consolas", 9))
+    log_box.pack(fill="both", expand=True, pady=(0, 8))
+
+    cancel_event = threading.Event()
+    running_state = {"active": False}
+
+    def _append_log(line: str) -> None:
+        def _ui() -> None:
+            if not root.winfo_exists():
+                return
+            log_box.configure(state="normal")
+            log_box.insert("end", line + "\n")
+            log_box.see("end")
+            log_box.configure(state="disabled")
+
+        try:
+            root.after(0, _ui)
+        except Exception:
+            pass
+
+    def _set_stage(text: str) -> None:
+        try:
+            root.after(0, lambda: stage_var.set(text) if root.winfo_exists() else None)
+        except Exception:
+            pass
+
+    btn_row = ttk.Frame(frm)
+    btn_row.pack(fill="x")
+
+    install_btn = ttk.Button(
+        btn_row,
+        text="再インストール" if already_installed else "インストール開始",
+    )
+    cancel_btn = ttk.Button(btn_row, text="キャンセル", state="disabled")
+    close_btn = ttk.Button(btn_row, text="閉じる", command=root.destroy)
+
+    def _offer_cleanup(reason_title: str, detail: str) -> None:
+        if not root.winfo_exists():
+            return
+        do_clean = messagebox.askyesno(
+            reason_title,
+            f"{detail}\n\n途中まで作成された irodori_server フォルダを削除してクリーンアップしますか？",
+            parent=root,
+        )
+        if do_clean:
+            irodori_setup.cleanup_irodori_server()
+            _append_log("[irodori-setup] irodori_server フォルダを削除しました。")
+            stage_var.set("クリーンアップ完了。いつでも最初からやり直せます。")
+
+    def _on_start() -> None:
+        if running_state["active"]:
+            return
+        running_state["active"] = True
+        cancel_event.clear()
+        install_btn.configure(state="disabled")
+        cancel_btn.configure(state="normal")
+        close_btn.configure(state="disabled")
+
+        def _worker() -> None:
+            try:
+                irodori_setup.install_irodori_server(
+                    profile=elig.profile,
+                    on_log=_append_log,
+                    on_stage=_set_stage,
+                    cancel_event=cancel_event,
+                )
+            except InterruptedError as exc:
+                def _on_cancel_done() -> None:
+                    running_state["active"] = False
+                    install_btn.configure(state="normal")
+                    cancel_btn.configure(state="disabled")
+                    close_btn.configure(state="normal")
+                    stage_var.set("キャンセルされました。")
+                    _offer_cleanup("インストールをキャンセルしました", str(exc))
+
+                root.after(0, _on_cancel_done)
+                return
+            except Exception as exc:
+                err_msg = str(exc)
+
+                def _on_fail() -> None:
+                    running_state["active"] = False
+                    install_btn.configure(state="normal")
+                    cancel_btn.configure(state="disabled")
+                    close_btn.configure(state="normal")
+                    stage_var.set("インストールに失敗しました。")
+                    _offer_cleanup("インストールエラー", err_msg)
+
+                root.after(0, _on_fail)
+                return
+
+            def _on_success() -> None:
+                running_state["active"] = False
+                install_btn.configure(state="normal", text="再インストール")
+                cancel_btn.configure(state="disabled")
+                close_btn.configure(state="normal")
+                stage_var.set("インストール完了！初回発話時にモデルが自動ダウンロードされます。")
+
+                switch = messagebox.askyesno(
+                    "Irodori-TTS 導入完了",
+                    "Irodori-TTS のインストールが完了しました。\n"
+                    "バックエンドを Irodori-TTS に切り替えてサーバーを再起動しますか？\n\n"
+                    "※ 初回の読み上げはモデルダウンロードのため 2〜3 分ほどかかり、"
+                    "アプリ側が一度タイムアウトする場合があります。"
+                    "失敗した場合は少し待ってからもう一度お試しください（2回目以降は数秒で応答します）。",
+                    parent=root,
+                )
+                if switch:
+                    new_cfg = json.loads(json.dumps(controller.cfg))
+                    new_cfg["backend"] = "irodori"
+                    ir_cfg = new_cfg.setdefault("irodori", {})
+                    ir_cfg["auto_start"] = True
+                    ir_cfg.setdefault("url", "http://127.0.0.1:8088/v1/audio/speech")
+                    ir_cfg.setdefault("health_url", "http://127.0.0.1:8088/health")
+                    # If no reference voice WAVs exist yet, default to "none" so VoiceDesign works immediately
+                    voices_dir = irodori_setup.get_irodori_install_dir() / "server" / "voices"
+                    has_voices = voices_dir.is_dir() and any(voices_dir.glob("*.wav"))
+                    if not has_voices:
+                        ir_cfg["voice"] = "none"
+                    controller.save_config(new_cfg)
+                    controller.restart()
+                    if on_installed is not None:
+                        on_installed()
+                    root.destroy()
+
+            root.after(0, _on_success)
+
+        threading.Thread(target=_worker, name="IrodoriInstallWorker", daemon=True).start()
+
+    def _on_cancel() -> None:
+        cancel_event.set()
+        cancel_btn.configure(state="disabled")
+        stage_var.set("キャンセル処理中...")
+
+    install_btn.configure(command=_on_start)
+    cancel_btn.configure(command=_on_cancel)
+
+    close_btn.pack(side="right")
+    cancel_btn.pack(side="right", padx=(0, 8))
+    install_btn.pack(side="right", padx=(0, 8))
+
+    root.mainloop()
+
+
 def run_tray(controller: BridgeServerController) -> None:
     import pystray
 
@@ -678,6 +1035,25 @@ def run_tray(controller: BridgeServerController) -> None:
         controller.stop()
         icon.stop()
 
+    def _open_irodori_wizard(icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+        if not settings_lock.acquire(blocking=False):
+            return
+
+        def _worker() -> None:
+            try:
+                open_irodori_wizard_dialog(controller, on_installed=lambda: icon.update_menu())
+            finally:
+                settings_lock.release()
+
+        threading.Thread(target=_worker, name="IrodoriWizardDialog", daemon=True).start()
+
+    def _irodori_status_text(_item: pystray.MenuItem) -> str:
+        if controller.is_irodori_starting:
+            return "Irodori-TTS: 起動中..."
+        ir_url = str(controller.cfg.get("irodori", {}).get("url", "http://127.0.0.1:8088/v1/audio/speech"))
+        health = irodori_setup.probe_irodori_health(ir_url, timeout=1.0)
+        return "Irodori-TTS: 接続OK" if health is not None else "Irodori-TTS: 未起動"
+
     def _voicevox_status_text(_item: pystray.MenuItem) -> str:
         if controller.is_voicevox_starting:
             return "VOICEVOX: 起動中..."
@@ -693,8 +1069,15 @@ def run_tray(controller: BridgeServerController) -> None:
             enabled=False,
             visible=lambda _i: controller.cfg.get("backend") == "voicevox",
         ),
+        pystray.MenuItem(
+            _irodori_status_text,
+            None,
+            enabled=False,
+            visible=lambda _i: controller.cfg.get("backend") == "irodori",
+        ),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("簡易設定を開く...", _open_settings, default=True),
+        pystray.MenuItem("Irodori-TTS 導入ウィザード...", _open_irodori_wizard),
         pystray.MenuItem("読み辞書を開く (pronunciation.json)", _open_dict),
         pystray.MenuItem("VOICEVOX 公式サイトを開く", lambda _i, _m: webbrowser.open(VOICEVOX_DOWNLOAD_URL)),
         pystray.Menu.SEPARATOR,

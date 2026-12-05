@@ -2,7 +2,7 @@
 ; Produces: dist\installer\LocalTTSBridge-Setup.exe
 
 #define MyAppName "LocalTTSBridge"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.2.0"
 #define MyAppPublisher "mowthow-works"
 #define MyAppURL "https://github.com/mowthow-works/LocalTTSBridge"
 #define MyAppExeName "LocalTTSBridge.exe"

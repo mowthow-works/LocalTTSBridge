@@ -8,6 +8,7 @@
   "irodori": {
     "url": "http://127.0.0.1:8088/v1/audio/speech",
     "health_url": "http://127.0.0.1:8088/health",
+    "auto_start": true,
     "model": "irodori-tts",
     "voice": "secretary",
     "caption": "明るい30代女性の声。秘書のように落ち着いた、丁寧で聞き取りやすい話し方。すこしつややかに",
