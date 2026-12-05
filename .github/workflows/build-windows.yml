@@ -59,13 +59,20 @@ jobs:
             if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
           }
 
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\LocalTTSBridge\*" -DestinationPath "dist\LocalTTSBridge-win-x64-portable.zip" -Force
+
       - name: Build LocalTTSBridge-Setup.exe (Inno Setup 6)
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File scripts/build_installer.ps1 -SkipExeBuild
 
-      - name: Upload LocalTTSBridge-Setup.exe artifact
+      - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: LocalTTSBridge-Setup
-          path: dist/installer/LocalTTSBridge-Setup.exe
+          name: LocalTTSBridge-Windows-Release
+          path: |
+            dist/installer/LocalTTSBridge-Setup.exe
+            dist/LocalTTSBridge-win-x64-portable.zip
           if-no-files-found: error
