@@ -213,5 +213,45 @@ class TestHealthEndpoint(unittest.TestCase):
             httpd.server_close()
 
 
+class TestWavVolumeGain(unittest.TestCase):
+    def _read_samples(self, wav_bytes: bytes) -> list[int]:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            raw = wf.readframes(wf.getnframes())
+        count = len(raw) // 2
+        return list(struct.unpack(f"<{count}h", raw))
+
+    def test_gain_zero_unity_and_clamp(self) -> None:
+        # Create a small 16-bit PCM WAV with known samples including high amplitude
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(struct.pack("<4h", 0, 10000, 25000, -25000))
+        src = buf.getvalue()
+
+        # 0.0 -> complete silence
+        muted = self._read_samples(server.apply_wav_gain(src, 0.0))
+        self.assertEqual(muted, [0, 0, 0, 0])
+
+        # 1.0 -> unchanged bytes
+        self.assertEqual(server.apply_wav_gain(src, 1.0), src)
+
+        # 2.0 -> doubled and clamped to [-32768, 32767]
+        boosted = self._read_samples(server.apply_wav_gain(src, 2.0))
+        self.assertEqual(boosted, [0, 20000, 32767, -32768])
+
+    def test_non_wav_input_safely_skipped(self) -> None:
+        fake_mp3 = b"\xff\xfb\x90\x00not-a-wav"
+        self.assertEqual(server.apply_wav_gain(fake_mp3, 0.5), fake_mp3)
+
+    def test_effective_volume_migration_from_legacy_voicevox_key(self) -> None:
+        self.assertAlmostEqual(server.get_effective_volume({"voicevox": {"volume_scale": 1.5}}), 1.5)
+        self.assertAlmostEqual(
+            server.get_effective_volume({"volume": 0.4, "voicevox": {"volume_scale": 1.5}}),
+            0.4,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

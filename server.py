@@ -15,6 +15,8 @@ Backends:
 from __future__ import annotations
 
 import argparse
+import array
+import io
 import json
 import os
 import shutil
@@ -24,6 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -276,10 +279,66 @@ def _build_encoder_command(
     return ffmpeg_args
 
 
+def get_effective_volume(cfg: dict[str, Any]) -> float:
+    """Resolve unified output volume (0.0 - 2.0), falling back to legacy voicevox.volume_scale."""
+    raw = cfg.get("volume")
+    if raw is None:
+        raw = cfg.get("voicevox", {}).get("volume_scale", 1.0)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 1.0
+    return max(0.0, min(2.0, val))
+
+
+def apply_wav_gain(wav_bytes: bytes, gain: float) -> bytes:
+    """Apply linear gain to 16-bit PCM WAV bytes with [-32768, 32767] clamping.
+
+    Safely returns the input unchanged if gain is ~1.0, input is not a valid WAV,
+    or sample width is not 16-bit PCM.
+    """
+    if abs(gain - 1.0) < 1e-6:
+        return wav_bytes
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            params = wf.getparams()
+            if params.sampwidth != 2:
+                return wav_bytes
+            raw_frames = wf.readframes(params.nframes)
+    except Exception:
+        return wav_bytes
+
+    samples = array.array("h")
+    samples.frombytes(raw_frames)
+    if sys.byteorder == "big":
+        samples.byteswap()
+
+    if gain <= 0.0:
+        scaled = array.array("h", [0] * len(samples))
+    else:
+        scaled = array.array(
+            "h",
+            (
+                32767 if (v := int(round(s * gain))) > 32767 else (-32768 if v < -32768 else v)
+                for s in samples
+            ),
+        )
+
+    if sys.byteorder == "big":
+        scaled.byteswap()
+
+    out = io.BytesIO()
+    with wave.open(out, "wb") as wf:
+        wf.setparams(params)
+        wf.writeframes(scaled.tobytes())
+    return out.getvalue()
+
+
 def wav_to_mp3(
     wav_bytes: bytes,
     mp3_cfg: dict[str, Any],
     *,
+    volume: float = 1.0,
     app_dir: Path | None = None,
 ) -> bytes:
     encoder_name, executable = detect_mp3_encoder(app_dir=app_dir)
@@ -289,9 +348,10 @@ def wav_to_mp3(
             "Run 'powershell -ExecutionPolicy Bypass -File scripts/fetch_lame.ps1' to install bin/lame.exe."
         )
 
+    wav_in = apply_wav_gain(wav_bytes, volume)
     cmd = _build_encoder_command(encoder_name, executable, mp3_cfg)
     run_kwargs: dict[str, Any] = {
-        "input": wav_bytes,
+        "input": wav_in,
         "capture_output": True,
         "timeout": 30,
     }
@@ -318,7 +378,8 @@ def synth_voicevox(text: str, cfg: dict[str, Any], speaker_override: int | None 
     query["speedScale"] = float(vv.get("speed_scale", 1.0))
     query["pitchScale"] = float(vv.get("pitch_scale", 0.0))
     query["intonationScale"] = float(vv.get("intonation_scale", 1.0))
-    query["volumeScale"] = float(vv.get("volume_scale", 1.0))
+    # Keep engine-side volumeScale at 1.0 to avoid double-applying gain with post-WAV gain
+    query["volumeScale"] = 1.0
 
     s_url = f"{base_url}/synthesis?speaker={speaker}"
     body = json.dumps(query, ensure_ascii=False).encode("utf-8")
@@ -331,7 +392,7 @@ def synth_voicevox(text: str, cfg: dict[str, Any], speaker_override: int | None 
     with urllib.request.urlopen(req2, timeout=timeout) as resp:
         wav_bytes = resp.read()
 
-    return wav_to_mp3(wav_bytes, cfg.get("mp3", {}))
+    return wav_to_mp3(wav_bytes, cfg.get("mp3", {}), volume=get_effective_volume(cfg))
 
 
 def synth_irodori(
@@ -386,7 +447,7 @@ def synth_irodori(
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         wav_bytes = resp.read()
 
-    return wav_to_mp3(wav_bytes, cfg.get("mp3", {}))
+    return wav_to_mp3(wav_bytes, cfg.get("mp3", {}), volume=get_effective_volume(cfg))
 
 
 def synth_openai_compat(text: str, cfg: dict[str, Any]) -> bytes:

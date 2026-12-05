@@ -489,9 +489,9 @@ def open_settings_dialog(controller: BridgeServerController, on_saved=None) -> N
             command=lambda: webbrowser.open(VOICEVOX_DOWNLOAD_URL),
         ).pack(side="right", padx=(8, 0))
 
-    # VOICEVOX Volume slider (0.0 - 2.0)
-    ttk.Label(frm, text="VOICEVOX 音量:").grid(row=3, column=0, sticky="w", pady=4)
-    vol_var = tk.DoubleVar(value=float(vv_cfg.get("volume_scale", 1.0)))
+    # Unified Volume slider (0.0 - 2.0, applied to all WAV-based backends)
+    ttk.Label(frm, text="音量:").grid(row=3, column=0, sticky="w", pady=4)
+    vol_var = tk.DoubleVar(value=server.get_effective_volume(raw_cfg))
     vol_frame = ttk.Frame(frm)
     vol_frame.grid(row=3, column=1, sticky="ew", pady=4, padx=(8, 0))
     vol_val_label = ttk.Label(vol_frame, text=f"{vol_var.get():.2f}", width=5)
@@ -524,18 +524,20 @@ def open_settings_dialog(controller: BridgeServerController, on_saved=None) -> N
 
     # VOICEVOX auto-start toggle
     vv_auto_var = tk.BooleanVar(value=bool(vv_cfg.get("auto_start", True)))
-    ttk.Checkbutton(
+    vv_auto_cb = ttk.Checkbutton(
         frm,
         text="VOICEVOX エンジンを自動起動する",
         variable=vv_auto_var,
-    ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(2, 4))
+    )
+    vv_auto_cb.grid(row=6, column=0, columnspan=2, sticky="w", pady=(2, 4))
 
     # VOICEVOX engine_path (optional, for portable installs)
     ttk.Label(frm, text="VOICEVOX run.exe:").grid(row=7, column=0, sticky="w", pady=4)
     vv_path_var = tk.StringVar(value=str(vv_cfg.get("engine_path", "")))
     vv_path_frame = ttk.Frame(frm)
     vv_path_frame.grid(row=7, column=1, sticky="ew", pady=4, padx=(8, 0))
-    ttk.Entry(vv_path_frame, textvariable=vv_path_var, width=22).pack(side="left", fill="x", expand=True)
+    vv_path_entry = ttk.Entry(vv_path_frame, textvariable=vv_path_var, width=22)
+    vv_path_entry.pack(side="left", fill="x", expand=True)
 
     def _browse_vv_exe() -> None:
         chosen = filedialog.askopenfilename(
@@ -546,7 +548,24 @@ def open_settings_dialog(controller: BridgeServerController, on_saved=None) -> N
         if chosen:
             vv_path_var.set(chosen)
 
-    ttk.Button(vv_path_frame, text="参照...", command=_browse_vv_exe, width=7).pack(side="right", padx=(4, 0))
+    vv_browse_btn = ttk.Button(vv_path_frame, text="参照...", command=_browse_vv_exe, width=7)
+    vv_browse_btn.pack(side="right", padx=(4, 0))
+
+    def _sync_backend_widgets(*_args) -> None:
+        is_vv = backend_var.get().strip() == "voicevox"
+        if is_vv:
+            speaker_widget.config(state="readonly" if speakers else "normal")
+            vv_auto_cb.config(state="normal")
+            vv_path_entry.config(state="normal")
+            vv_browse_btn.config(state="normal")
+        else:
+            speaker_widget.config(state="disabled")
+            vv_auto_cb.config(state="disabled")
+            vv_path_entry.config(state="disabled")
+            vv_browse_btn.config(state="disabled")
+
+    backend_cb.bind("<<ComboboxSelected>>", _sync_backend_widgets)
+    _sync_backend_widgets()
 
     # Config path display
     ttk.Label(
@@ -578,8 +597,8 @@ def open_settings_dialog(controller: BridgeServerController, on_saved=None) -> N
         raw_cfg["backend"] = backend_var.get().strip()
         raw_cfg["port"] = port_val
         raw_cfg["host"] = "0.0.0.0" if lan_var.get() else "127.0.0.1"
+        raw_cfg["volume"] = round(float(vol_var.get()), 2)
         raw_cfg.setdefault("voicevox", {})["speaker"] = speaker_val
-        raw_cfg["voicevox"]["volume_scale"] = round(float(vol_var.get()), 2)
         raw_cfg["voicevox"]["auto_start"] = bool(vv_auto_var.get())
         raw_cfg["voicevox"]["engine_path"] = vv_path_var.get().strip()
 
