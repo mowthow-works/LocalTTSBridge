@@ -502,6 +502,7 @@ def make_handler(
     config_path: Path | None = None,
     pronunciation_path: Path | None = None,
     on_voicevox_unavailable=None,
+    on_irodori_unavailable=None,
 ):
     class TTSHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -613,7 +614,13 @@ def make_handler(
                         else:
                             raise
                 elif backend == "irodori":
-                    mp3_bytes = synth_irodori(synth_text, cfg)
+                    try:
+                        mp3_bytes = synth_irodori(synth_text, cfg)
+                    except urllib.error.URLError:
+                        if on_irodori_unavailable is not None and on_irodori_unavailable():
+                            mp3_bytes = synth_irodori(synth_text, cfg)
+                        else:
+                            raise
                 elif backend == "openai_compat":
                     mp3_bytes = synth_openai_compat(synth_text, cfg)
                 else:

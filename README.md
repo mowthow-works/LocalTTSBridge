@@ -332,12 +332,42 @@ curl.exe -s -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary "
 | `pronunciation.json` | ユーザー読み辞書（ホットリロード対応） |
 | `test_text_normalizer.py` | `text_normalizer.py` の単体テスト |
 | `test_server.py` | MP3 バイトレベル検証・ユーザー領域設定・`/health`・音量ゲインの単体テスト |
+| `irodori_setup.py` | Irodori-TTS Windows ネイティブ版の GPU/ドライバ/ディスク自動判定・スタンドアロン導入・自動起動ヘルパー |
+| `test_irodori_setup.py` | `irodori_setup.py`（GPU 判定・pyproject パッチ・ポート競合ガード）の単体テスト |
 | `scripts/fetch_lame.ps1` | Windows 用 `bin/lame.exe`（LAME 3.100.1）の SHA256 検証付き取得スクリプト |
 | `THIRD_PARTY_LICENSES.txt` | 同梱・取得するサードパーティ製品（LAME、pystray、Pillow 等）のライセンス表記 |
 | `config.json` | ホスト・ポート・バックエンド・音量・声質・MP3 出力設定 |
 | `start_tts.ps1` | バックエンド（WSL2）＋ブリッジのワンショット起動・終了スクリプト |
 | `start_tts.cmd` / `start_tts_irodori.cmd` / `start_tts_voicevox.cmd` | エクスプローラーからダブルクリック起動できるランチャー |
 | `colab/irodori_tts_server_colab.ipynb` | Google Colab（L4 / T4）で `Irodori-TTS-Server` を起動する比較実験用ノートブック |
+
+---
+
+## Irodori-TTS 導入ウィザード（Windows ネイティブ・WSL2 不要）
+
+NVIDIA GPU 搭載の Windows PC では、トレイメニューの **「Irodori-TTS 導入ウィザード...」** から WSL2・システム Python・Git なしで Irodori-TTS-Server（`cu128`）を自動導入できます。
+
+### 自動判定条件（満たさない場合は VOICEVOX / Google Colab を案内）
+
+| 項目 | 必要条件 | 備考 |
+| --- | --- | --- |
+| **GPU** | NVIDIA GPU（`nvidia-smi` で検出） | VRAM 4096 MiB 以上（4〜6GB は Small-MF + CPU Codec を自動適用、7GB 以上は標準 CUDA 設定） |
+| **NVIDIA ドライバ** | **570.x 以降** | PyTorch `cu128` 実行前提。570 未満だと `uv sync` は通っても推論時に CUDA 初期化エラーで失敗するため事前ブロック |
+| **ディスク空き容量** | **10 GB 以上**（`%LOCALAPPDATA%` 側ドライブ） | 仮想環境約 5.1 GB ＋ 初回発話時の Hugging Face モデル約 2〜3 GB ＋ 作業余裕 |
+
+### 自動起動とポート競合ガード
+
+- 導入後は `config.json` の `irodori.auto_start: true` により、バックエンドが `irodori` のときにバックグラウンドで自動起動します。
+- 起動前に `http://127.0.0.1:8088/health` を確認し、既に起動中（WSL2 版 Irodori サーバー等）であれば二重起動せず既存サーバーを利用します。
+- インストール途中で失敗・キャンセルした場合は、`%LOCALAPPDATA%\LocalTTSBridge\irodori_server` のクリーンアップを選択できます。
+
+### Windows ネイティブ実測値（GTX 1650 4096 MiB / Driver 572.16）
+
+- 固定版数: `uv 0.13.13` / `Irodori-TTS-Server@b3c34e13f1` / `Irodori-TTS@f01c08cd40` / `dacvae@414c20785f` / `silentcipher@d46d7d0893`
+- `uv sync --python 3.10 --extra cu128 --no-dev`: **約 599 秒（約 10 分）** / ディスク使用量 **5.08 GB**
+- `/health` 起動: 初回 **26.1 秒** / 2回目以降 **5.1 秒**
+- 初回 `POST /v1/audio/speech`（HF モデル DL＋ロード込み）: **約 142.8 秒**
+- 2回目（ウォーム）合成: **5.4 秒** / 合成後 VRAM: **2919 MiB / 4096 MiB**
 
 ---
 
