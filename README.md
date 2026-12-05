@@ -59,7 +59,29 @@ https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
 
 ---
 
-## クイックスタート（VOICEVOX で最短に音を出す）
+## クイックスタート（Desktop Mascot for Muse 利用者・非開発者向け）
+
+### A. インストーラ（`LocalTTSBridge-Setup.exe`）で導入する（推奨）
+Python も WSL2 も不要です。
+
+1. **VOICEVOX を準備する（以下のどちらか 1 つ）**
+   - **通常版（おすすめ）**: [VOICEVOX 公式サイト](https://voicevox.hiroshiba.jp/) からインストールします（エディタを起動しなくても、`LocalTTSBridge` が裏でエンジン `run.exe` を自動起動できます）。
+   - **エンジン単体版（GUI 不要な場合）**: PowerShell で以下を実行すると、公式 GitHub Releases から VOICEVOX Engine（Windows CPU 単体版・約 1.8 GB・SHA256 検証付き）を `%LOCALAPPDATA%\LocalTTSBridge\voicevox_engine` に展開します。
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File scripts/fetch_voicevox_engine.ps1
+     ```
+   > **利用規約に関する注意**: 生成された音声の利用条件・クレジット表記義務等は、各 VOICEVOX キャラクターの利用規約（[公式サイト](https://voicevox.hiroshiba.jp/)）に従ってください。
+2. **`LocalTTSBridge-Setup.exe` を実行する**
+   - 未署名のインストーラのため、Windows SmartScreen の青い警告画面（「Windows によって PC が保護されました」）が表示された場合は、**「詳細情報」→「実行」** をクリックしてください。
+   - ウィザードに従ってインストールします（管理者権限不要で `%LOCALAPPDATA%\Programs\LocalTTSBridge` へ導入されます）。必要に応じて「Windows 起動時に自動起動する」や「ファイアウォール許可（LAN 公開・M5Stack ガジェット等から使う場合）」を選択できます。
+3. **トレイアイコンから設定する**
+   - 起動するとタスクトレイに緑色のスピーカーアイコンが表示されます。右クリック → **「簡易設定を開く...」** から、バックエンド（`voicevox`）・話者を選択して「保存して再起動」を押します。
+   - 既定では「VOICEVOX エンジンを自動起動する」が ON になっており、ブリッジ起動時にエンジンが未起動であれば裏で自動起動します（終了時に落とすのはブリッジ自身が起動したエンジンのみです）。
+4. **アンインストールと残存データについて**
+   - Windows の「アプリと機能」またはスタートメニューからアンインストールできます。
+   - 設定ファイル（`%APPDATA%\LocalTTSBridge`）および単体導入した VOICEVOX エンジン（`%LOCALAPPDATA%\LocalTTSBridge`）は再インストール時の引き継ぎのため残ります。完全に削除したい場合はこれら 2 フォルダを手動で削除してください。
+
+### B. ソースコードから VOICEVOX で最短に音を出す（開発者向け）
 
 初めての方は、VOICEVOX ルートが一番簡単です（WSL2 も GPU も不要）。
 
@@ -92,6 +114,10 @@ https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
 | `LocalTTSBridge.spec` | PyInstaller (`--onedir`) ビルド定義ファイル |
 | `requirements-gui.txt` | トレイ UI / EXE ビルド用の追加パッケージ一覧（`pystray`, `Pillow`, `pyinstaller`） |
 | `scripts/build_exe.ps1` | `bin/lame.exe` 取得＋PyInstaller ビルドを一括実行するスクリプト |
+| `scripts/build_installer.ps1` | EXE ビルド＋Inno Setup 6 で `LocalTTSBridge-Setup.exe` を生成するスクリプト |
+| `scripts/fetch_voicevox_engine.ps1` | 公式 VOICEVOX Engine（Windows CPU 単体版）を SHA256 検証付きで取得・展開するスクリプト |
+| `installer/LocalTTSBridge.iss` | Inno Setup 6 用インストーラ定義（日本語 UI・スタートアップ・任意ファイアウォール許可） |
+| `.github/workflows/build-windows.yml` | GitHub Actions 上でテスト・EXE ビルド・スモーク確認・インストーラ生成を行う CI |
 | `scripts/generate_icon.py` | アプリ／トレイ用アイコン（`assets/icon.png`, `assets/icon.ico`）生成スクリプト |
 | `text_normalizer.py` | 数字・時刻・日付・助数詞・英語・マークダウンの日本語読み正規化 |
 | `pronunciation.json` | ユーザー読み辞書（ホットリロード対応） |

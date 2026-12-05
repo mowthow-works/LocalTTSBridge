@@ -18,6 +18,7 @@ import ctypes
 import json
 import os
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -60,6 +61,37 @@ def release_single_instance_mutex(handle: int | None) -> None:
             ctypes.windll.kernel32.CloseHandle(handle)
         except Exception:
             pass
+
+
+def find_voicevox_engine_exe() -> Path | None:
+    """Find VOICEVOX engine run.exe in priority order:
+    1. Managed standalone engine under %LOCALAPPDATA%\\LocalTTSBridge\\voicevox_engine
+    2. Standard official VOICEVOX installation (%LOCALAPPDATA%\\Programs\\VOICEVOX\\vv-engine\\run.exe)
+    3. Program Files VOICEVOX installation
+    """
+    local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_appdata:
+        managed_root = Path(local_appdata) / "LocalTTSBridge" / "voicevox_engine"
+        direct = managed_root / "run.exe"
+        if direct.is_file():
+            return direct.resolve()
+        if managed_root.is_dir():
+            for cand in managed_root.rglob("run.exe"):
+                if cand.is_file():
+                    return cand.resolve()
+
+        official_user = Path(local_appdata) / "Programs" / "VOICEVOX" / "vv-engine" / "run.exe"
+        if official_user.is_file():
+            return official_user.resolve()
+
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)"):
+        pf = os.environ.get(env_key, "").strip()
+        if pf:
+            cand = Path(pf) / "VOICEVOX" / "vv-engine" / "run.exe"
+            if cand.is_file():
+                return cand.resolve()
+
+    return None
 
 
 def probe_voicevox_speakers(base_url: str, timeout: float = 2.0) -> list[tuple[int, str]] | None:
@@ -126,11 +158,80 @@ class BridgeServerController:
         self._lock = threading.Lock()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._vv_proc: subprocess.Popen | None = None
+        self._vv_starting: bool = False
 
         self.config_path: Path | None = None
         self.pronunciation_path: Path | None = None
         self.cfg: dict[str, Any] = {}
         self.last_error: str | None = None
+
+    @property
+    def is_voicevox_starting(self) -> bool:
+        return self._vv_starting
+
+    def _maybe_auto_start_voicevox(self, cfg: dict[str, Any]) -> None:
+        """If backend is voicevox and auto_start is enabled, launch local run.exe if not already running."""
+        if cfg.get("backend") != "voicevox":
+            return
+        vv_cfg = cfg.get("voicevox", {})
+        if not vv_cfg.get("auto_start", True):
+            return
+
+        vv_url = str(vv_cfg.get("url", "http://127.0.0.1:50021"))
+        if probe_voicevox_speakers(vv_url, timeout=1.0) is not None:
+            return  # Already running externally; never manage or kill it
+
+        exe = find_voicevox_engine_exe()
+        if exe is None:
+            return
+
+        def _launch_and_wait() -> None:
+            self._vv_starting = True
+            try:
+                kwargs: dict[str, Any] = {
+                    "cwd": str(exe.parent),
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL,
+                }
+                if os.name == "nt":
+                    kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                print(f"[tts-bridge] auto-starting VOICEVOX engine: {exe}", flush=True)
+                proc = subprocess.Popen([str(exe)], **kwargs)
+                with self._lock:
+                    self._vv_proc = proc
+
+                # Poll /speakers up to 30 seconds until ready
+                for _ in range(30):
+                    if proc.poll() is not None:
+                        print(f"[tts-bridge] VOICEVOX engine exited early (rc={proc.returncode})", flush=True)
+                        break
+                    if probe_voicevox_speakers(vv_url, timeout=1.0) is not None:
+                        print("[tts-bridge] VOICEVOX engine is ready.", flush=True)
+                        break
+                    time.sleep(1.0)
+            except Exception as exc:
+                print(f"[tts-bridge] failed to auto-start VOICEVOX engine: {exc}", file=sys.stderr, flush=True)
+            finally:
+                self._vv_starting = False
+
+        threading.Thread(target=_launch_and_wait, name="VoicevoxAutoStart", daemon=True).start()
+
+    def _stop_managed_voicevox(self) -> None:
+        """Terminate ONLY the VOICEVOX engine process spawned by this bridge."""
+        with self._lock:
+            proc = self._vv_proc
+            self._vv_proc = None
+        if proc is not None and proc.poll() is None:
+            print(f"[tts-bridge] stopping managed VOICEVOX engine (pid={proc.pid})", flush=True)
+            try:
+                proc.terminate()
+                proc.wait(timeout=5.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
     @property
     def is_running(self) -> bool:
@@ -202,6 +303,7 @@ class BridgeServerController:
                     f"[tts-bridge] listening on http://{host}:{port} (backend={cfg.get('backend')})",
                     flush=True,
                 )
+                self._maybe_auto_start_voicevox(cfg)
                 return True
             except Exception as exc:
                 self.last_error = str(exc)
@@ -221,6 +323,7 @@ class BridgeServerController:
                 pass
         if thread is not None and thread.is_alive():
             thread.join(timeout=3.0)
+        self._stop_managed_voicevox()
 
     def restart(self) -> bool:
         self.stop()
@@ -361,13 +464,21 @@ def open_settings_dialog(controller: BridgeServerController, on_saved=None) -> N
         variable=lan_var,
     ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 4))
 
+    # VOICEVOX auto-start toggle
+    vv_auto_var = tk.BooleanVar(value=bool(vv_cfg.get("auto_start", True)))
+    ttk.Checkbutton(
+        frm,
+        text="VOICEVOX エンジンを自動起動する",
+        variable=vv_auto_var,
+    ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(2, 4))
+
     # Config path display
     ttk.Label(
         frm,
         text=f"設定ファイル: {cfg_path}",
         foreground="#666666",
         wraplength=380,
-    ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(8, 8))
+    ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(8, 8))
 
     def _on_save() -> None:
         try:
@@ -392,6 +503,7 @@ def open_settings_dialog(controller: BridgeServerController, on_saved=None) -> N
         raw_cfg["port"] = port_val
         raw_cfg["host"] = "0.0.0.0" if lan_var.get() else "127.0.0.1"
         raw_cfg.setdefault("voicevox", {})["speaker"] = speaker_val
+        raw_cfg["voicevox"]["auto_start"] = bool(vv_auto_var.get())
 
         try:
             saved_path = controller.save_config(raw_cfg)
@@ -423,7 +535,7 @@ def open_settings_dialog(controller: BridgeServerController, on_saved=None) -> N
             )
 
     btn_frame = ttk.Frame(frm)
-    btn_frame.grid(row=6, column=0, columnspan=2, sticky="e", pady=(8, 0))
+    btn_frame.grid(row=7, column=0, columnspan=2, sticky="e", pady=(8, 0))
     ttk.Button(btn_frame, text="キャンセル", command=root.destroy).pack(side="right", padx=(8, 0))
     ttk.Button(btn_frame, text="保存して再起動", command=_on_save).pack(side="right")
 
@@ -475,6 +587,8 @@ def run_tray(controller: BridgeServerController) -> None:
         icon.stop()
 
     def _voicevox_status_text(_item: pystray.MenuItem) -> str:
+        if controller.is_voicevox_starting:
+            return "VOICEVOX: 起動中..."
         vv_url = str(controller.cfg.get("voicevox", {}).get("url", "http://127.0.0.1:50021"))
         speakers = probe_voicevox_speakers(vv_url, timeout=1.0)
         return "VOICEVOX: 接続OK" if speakers is not None else "VOICEVOX: 未起動"
