@@ -290,7 +290,14 @@ def wav_to_mp3(
         )
 
     cmd = _build_encoder_command(encoder_name, executable, mp3_cfg)
-    proc = subprocess.run(cmd, input=wav_bytes, capture_output=True, timeout=30)
+    run_kwargs: dict[str, Any] = {
+        "input": wav_bytes,
+        "capture_output": True,
+        "timeout": 30,
+    }
+    if os.name == "nt":
+        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    proc = subprocess.run(cmd, **run_kwargs)
     if proc.returncode != 0 or not proc.stdout:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"{encoder_name} WAV->MP3 failed (rc={proc.returncode}): {err}")

@@ -14,3 +14,7 @@ config - *.json
 
 # Bundled / fetched third-party binaries
 bin/
+
+# PyInstaller build artifacts
+build/
+dist/

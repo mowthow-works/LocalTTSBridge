@@ -9,7 +9,8 @@
 ESP32 / M5Stack などの組み込みガジェット（例: Muse Gadget SDK）から、PC アプリ・Web アプリ・スクリプトまで、クライアント側を特定の TTS エンジンに依存させずに音声合成を利用できます。
 
 ## 主な特徴
-- **依存パッケージなし**: Python 3 標準ライブラリのみで動作
+- **依存パッケージなし**: ブリッジ本体（`server.py`）は Python 3 標準ライブラリのみで動作（トレイ常駐 UI / Windows EXE ビルド時のみ `requirements-gui.txt` を使用）
+- **Windows トレイ常駐 UI / EXE 対応**: `LocalTTSBridge.exe`（PyInstaller `--onedir`）により Python 未導入環境でも起動可能。タスクトレイから稼働確認・バックエンド／話者／ポート／LAN 公開設定・読み辞書編集が可能
 - **マルチバックエンド切替**: `irodori`（Irodori-TTS-Server）/ `voicevox`（VOICEVOX Engine）/ `openai_compat` を `config.json`・環境変数・起動引数で差し替え可能
 - **日本語読み上げ正規化 (`text_normalizer.py` + `pronunciation.json`)**:
   - 時刻（`14:30`）・日付（`2026/11/29`）・助数詞・単位（`%`, `℃`, `GB` 等）・数値の音便を自然な日本語読みへ自動変換
@@ -87,6 +88,11 @@ https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
 | ファイル | 役割 |
 |---|---|
 | `server.py` | 統一 HTTP TTS ブリッジサーバー本体（`POST /tts`, `GET /health`） |
+| `tray_app.py` | タスクトレイ常駐 UI・`tkinter` 簡易設定・`--headless` エントリーポイント |
+| `LocalTTSBridge.spec` | PyInstaller (`--onedir`) ビルド定義ファイル |
+| `requirements-gui.txt` | トレイ UI / EXE ビルド用の追加パッケージ一覧（`pystray`, `Pillow`, `pyinstaller`） |
+| `scripts/build_exe.ps1` | `bin/lame.exe` 取得＋PyInstaller ビルドを一括実行するスクリプト |
+| `scripts/generate_icon.py` | アプリ／トレイ用アイコン（`assets/icon.png`, `assets/icon.ico`）生成スクリプト |
 | `text_normalizer.py` | 数字・時刻・日付・助数詞・英語・マークダウンの日本語読み正規化 |
 | `pronunciation.json` | ユーザー読み辞書（ホットリロード対応） |
 | `test_text_normalizer.py` | `text_normalizer.py` の単体テスト |
@@ -119,6 +125,18 @@ https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
 
   # VOICEVOX を話者 ID 指定で起動
   .\start_tts.ps1 -Backend voicevox -Speaker 8
+  ```
+
+### Windows EXE（トレイ常駐 UI）のビルド・起動
+Python 未導入の環境向け、または黒い画面を出さずにタスクトレイ常駐させたい場合は、`--onedir` 形式の EXE をビルドして利用できます。
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/build_exe.ps1
+```
+ビルドが完了すると `dist/LocalTTSBridge/LocalTTSBridge.exe` が生成されます。
+- **通常起動（トレイ常駐）**: `dist\LocalTTSBridge\LocalTTSBridge.exe` をダブルクリックします。タスクトレイのアイコンを右クリックして、稼働ステータス確認・簡易設定（バックエンド切替、VOICEVOX 話者選択、ポート変更、LAN 公開設定）・読み辞書（`pronunciation.json`）編集・終了が行えます。
+- **ヘッドレス起動（CLI / 自動テスト向け）**:
+  ```powershell
+  .\dist\LocalTTSBridge\LocalTTSBridge.exe --headless
   ```
 
 ### 手動起動
@@ -162,7 +180,7 @@ VOICEVOX を使う場合の最小構成は次の通りです（他のセクシ�
 
 ```json
 {
-  "host": "0.0.0.0",
+  "host": "127.0.0.1",
   "port": 8080,
   "backend": "voicevox",
   "voicevox": {
@@ -171,6 +189,7 @@ VOICEVOX を使う場合の最小構成は次の通りです（他のセクシ�
   }
 }
 ```
+> デフォルトは同一 PC 内利用（`127.0.0.1`・ファイアウォール設定不要）です。M5Stack 等の LAN 上デバイスから接続する場合は、簡易設定の「LAN 公開（M5Stack ガジェット等から使う場合）」を ON にするか、`config.json` の `host` を `"0.0.0.0"` に変更してください（既存の `%APPDATA%\LocalTTSBridge\config.json` は上書きされません）。
 
 ### Irodori-TTS の声質カスタマイズ
 `irodori` セクションを編集することで、クライアント側を変更せずに声質や挙動を調整できます。

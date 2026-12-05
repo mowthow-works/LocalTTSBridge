@@ -32,3 +32,27 @@ Source code for LAME 3.100 is publicly available from the official SourceForge
 repository listed above. LocalTTSBridge invokes `lame.exe` as a separate
 external process over stdin/stdout pipes and does not statically or dynamically
 link against LAME libraries.
+
+-------------------------------------------------------------------------------
+pystray
+-------------------------------------------------------------------------------
+License:      GNU Lesser General Public License v3.0 or later (LGPL-3.0-or-later)
+Project URL:  https://github.com/moses-palmer/pystray
+Source Code:  https://github.com/moses-palmer/pystray
+
+Copyright (C) 2016-2024 Moses Palmér.
+Licensed under the GNU Lesser General Public License v3.0 or later.
+See <https://www.gnu.org/licenses/lgpl-3.0.html>.
+
+-------------------------------------------------------------------------------
+Pillow (PIL Fork)
+-------------------------------------------------------------------------------
+License:      MIT-CMU License (Historical Permission Notice and Disclaimer)
+Project URL:  https://python-pillow.org/
+Source Code:  https://github.com/python-pillow/Pillow
+
+Copyright (c) 1997-2011 by Secret Labs AB.
+Copyright (c) 1995-2011 by Fredrik Lundh and contributors.
+Copyright (c) 2010-2025 by Jeffrey A. Clark and contributors.
+Licensed under the MIT-CMU License.
+See <https://github.com/python-pillow/Pillow/blob/main/LICENSE>.
