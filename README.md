@@ -93,13 +93,13 @@ Python も WSL2 も不要です。
 
 M5Stack CoreS3 SE から LAN 経由で `LocalTTSBridge` を呼び出し、Muse の返答を日本語音声で再生するデモです。
 
-**MuseWithTTS_M5Stack.mp4**
+https://github.com/user-attachments/assets/283de389-3560-4ee8-a0cd-4f1508be8408
 
 ### 2. デスクトップマスコットからの音声読み上げ（desktop-mascot-for-muse）
 
 デスクトップマスコットの吹き出しテキストを `LocalTTSBridge` へ非同期送信し、音声読み上げするデモです。
 
-**MuseWithTTS_WinMascot_r2.mp4**
+https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
 
 ---
 
