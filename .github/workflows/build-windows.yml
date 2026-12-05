@@ -1,0 +1,78 @@
+name: Build Windows Installer
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "v0.1.0-draft-win-native"
+      - "dev/*"
+      - "main"
+    paths:
+      - "server.py"
+      - "tray_app.py"
+      - "text_normalizer.py"
+      - "config.json"
+      - "pronunciation.json"
+      - "LocalTTSBridge.spec"
+      - "requirements-gui.txt"
+      - "THIRD_PARTY_LICENSES.txt"
+      - "assets/**"
+      - "installer/**"
+      - "scripts/**"
+      - ".github/workflows/build-windows.yml"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch and verify bin/lame.exe
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts/fetch_lame.ps1
+
+      - name: Run unit tests
+        shell: pwsh
+        run: python -m unittest discover -v
+
+      - name: Build LocalTTSBridge.exe (--onedir)
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts/build_exe.ps1
+
+      - name: Smoke test LocalTTSBridge.exe (--headless /health)
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD "dist\LocalTTSBridge\LocalTTSBridge.exe"
+          $proc = Start-Process -FilePath $exe -ArgumentList "--headless","--allow-multiple","--port","18080","--backend","voicevox","--no-warmup" -PassThru
+          try {
+            Start-Sleep -Seconds 3
+            $resp = Invoke-WebRequest -Uri "http://127.0.0.1:18080/health" -TimeoutSec 8 -UseBasicParsing
+            if ($resp.StatusCode -ne 200) { throw "Unexpected status: $($resp.StatusCode)" }
+            Write-Host "Smoke test OK: $($resp.Content)"
+          } finally {
+            if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+          }
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\LocalTTSBridge\*" -DestinationPath "dist\LocalTTSBridge-win-x64-portable.zip" -Force
+
+      - name: Build LocalTTSBridge-Setup.exe (Inno Setup 6)
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts/build_installer.ps1 -SkipExeBuild
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalTTSBridge-Windows-Release
+          path: |
+            dist/installer/LocalTTSBridge-Setup.exe
+            dist/LocalTTSBridge-win-x64-portable.zip
+          if-no-files-found: error

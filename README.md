@@ -9,12 +9,13 @@
 ESP32 / M5Stack などの組み込みガジェット（例: Muse Gadget SDK）から、PC アプリ・Web アプリ・スクリプトまで、クライアント側を特定の TTS エンジンに依存させずに音声合成を利用できます。
 
 ## 主な特徴
-- **依存パッケージなし**: Python 3 標準ライブラリのみで動作
+- **依存パッケージなし**: ブリッジ本体（`server.py`）は Python 3 標準ライブラリのみで動作（トレイ常駐 UI / Windows EXE ビルド時のみ `requirements-gui.txt` を使用）
+- **Windows トレイ常駐 UI / EXE 対応**: `LocalTTSBridge.exe`（PyInstaller `--onedir`）により Python 未導入環境でも起動可能。タスクトレイから稼働確認・バックエンド／話者／ポート／LAN 公開設定・読み辞書編集が可能
 - **マルチバックエンド切替**: `irodori`（Irodori-TTS-Server）/ `voicevox`（VOICEVOX Engine）/ `openai_compat` を `config.json`・環境変数・起動引数で差し替え可能
 - **日本語読み上げ正規化 (`text_normalizer.py` + `pronunciation.json`)**:
   - 時刻（`14:30`）・日付（`2026/11/29`）・助数詞・単位（`%`, `℃`, `GB` 等）・数値の音便を自然な日本語読みへ自動変換
   - 英単語・略語をカタカナ変換（`pronunciation.json` は編集・保存するだけでブリッジ再起動なしに自動反映）
-- **ストリーム連結対応 MP3 出力**: `ffmpeg`（未導入の Windows 環境では WSL2 の `ffmpeg` を自動利用）により `-write_xing 0 -id3v2_version 0` 付きで純粋な MP3 フレームを生成し、複数文節を連結再生しても境界ノイズが発生しない
+- **ストリーム連結対応 MP3 出力**: 同梱 `bin/lame.exe`（`-t --cbr` で Xing/ID3 ヘッダなしの純粋な MP3 フレームを生成）を優先利用し、未配置時はシステム `lame` → システム `ffmpeg` → WSL2 `ffmpeg` へ自動フォールバック。複数文節を連結再生しても境界ノイズが発生しない
 - **起動時ウォームアップ**: Irodori-TTS の初回モデルロード遅延によるクライアント側タイムアウトを防止
 - **リモート切替対応**: ローカル（WSL2）をデフォルトとしつつ、Google Colab（L4 / T4 GPU）上の `Irodori-TTS-Server` 等へ `-IrodoriUrl` だけで一時切替可能
 
@@ -39,7 +40,10 @@ https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
 ### 動作環境
 - Windows 10 / 11（同梱の起動ランチャー `.cmd` / `.ps1` は Windows 用）
 - Python 3（ブリッジ本体は標準ライブラリのみで動作し、追加パッケージは不要）
-- ffmpeg（MP3 変換に使用。未導入の Windows 環境では、WSL2 側の ffmpeg を自動で利用します）
+- MP3 エンコーダ: Windows 単体で完結動作させる場合は、以下のコマンドで `bin/lame.exe`（LAME 3.100.1 / SHA256 検証付き）を取得してください（未配置時はシステム `lame` → システム `ffmpeg` → WSL2 `ffmpeg` の順に自動フォールバックします）。
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File scripts/fetch_lame.ps1
+  ```
 
 ### TTS エンジン（バックエンド）
 ブリッジ本体とは別に、音声合成を行う TTS エンジンをどれか 1 つ用意してください。
@@ -55,7 +59,29 @@ https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
 
 ---
 
-## クイックスタート（VOICEVOX で最短に音を出す）
+## クイックスタート（Desktop Mascot for Muse 利用者・非開発者向け）
+
+### A. インストーラ（`LocalTTSBridge-Setup.exe`）で導入する（推奨）
+Python も WSL2 も不要です。
+
+1. **VOICEVOX を準備する（以下のどちらか 1 つ）**
+   - **通常版（おすすめ）**: [VOICEVOX 公式サイト](https://voicevox.hiroshiba.jp/) からインストールします（エディタを起動しなくても、`LocalTTSBridge` が裏でエンジン `run.exe` を自動起動できます）。
+   - **エンジン単体版（GUI 不要な場合）**: PowerShell で以下を実行すると、公式 GitHub Releases から VOICEVOX Engine（Windows CPU 単体版・約 1.8 GB・SHA256 検証付き）を `%LOCALAPPDATA%\LocalTTSBridge\voicevox_engine` に展開します。
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File scripts/fetch_voicevox_engine.ps1
+     ```
+   > **利用規約に関する注意**: 生成された音声の利用条件・クレジット表記義務等は、各 VOICEVOX キャラクターの利用規約（[公式サイト](https://voicevox.hiroshiba.jp/)）に従ってください。
+2. **`LocalTTSBridge-Setup.exe` を実行する**
+   - 未署名のインストーラのため、Windows SmartScreen の青い警告画面（「Windows によって PC が保護されました」）が表示された場合は、**「詳細情報」→「実行」** をクリックしてください。
+   - ウィザードに従ってインストールします（管理者権限不要で `%LOCALAPPDATA%\Programs\LocalTTSBridge` へ導入されます）。必要に応じて「Windows 起動時に自動起動する」や「ファイアウォール許可（LAN 公開・M5Stack ガジェット等から使う場合）」を選択できます。
+3. **トレイアイコンから設定する**
+   - 起動するとタスクトレイに緑色のスピーカーアイコンが表示されます。右クリック → **「簡易設定を開く...」** から、バックエンド（`voicevox`）・話者を選択して「保存して再起動」を押します。
+   - 既定では「VOICEVOX エンジンを自動起動する」が ON になっており、ブリッジ起動時にエンジンが未起動であれば裏で自動起動します（終了時に落とすのはブリッジ自身が起動したエンジンのみです）。
+4. **アンインストールと残存データについて**
+   - Windows の「アプリと機能」またはスタートメニューからアンインストールできます。
+   - 設定ファイル（`%APPDATA%\LocalTTSBridge`）および単体導入した VOICEVOX エンジン（`%LOCALAPPDATA%\LocalTTSBridge`）は再インストール時の引き継ぎのため残ります。完全に削除したい場合はこれら 2 フォルダを手動で削除してください。
+
+### B. ソースコードから VOICEVOX で最短に音を出す（開発者向け）
 
 初めての方は、VOICEVOX ルートが一番簡単です（WSL2 も GPU も不要）。
 
@@ -84,9 +110,21 @@ https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
 | ファイル | 役割 |
 |---|---|
 | `server.py` | 統一 HTTP TTS ブリッジサーバー本体（`POST /tts`, `GET /health`） |
+| `tray_app.py` | タスクトレイ常駐 UI・`tkinter` 簡易設定・`--headless` エントリーポイント |
+| `LocalTTSBridge.spec` | PyInstaller (`--onedir`) ビルド定義ファイル |
+| `requirements-gui.txt` | トレイ UI / EXE ビルド用の追加パッケージ一覧（`pystray`, `Pillow`, `pyinstaller`） |
+| `scripts/build_exe.ps1` | `bin/lame.exe` 取得＋PyInstaller ビルドを一括実行するスクリプト |
+| `scripts/build_installer.ps1` | EXE ビルド＋Inno Setup 6 で `LocalTTSBridge-Setup.exe` を生成するスクリプト |
+| `scripts/fetch_voicevox_engine.ps1` | 公式 VOICEVOX Engine（Windows CPU 単体版）を SHA256 検証付きで取得・展開するスクリプト |
+| `installer/LocalTTSBridge.iss` | Inno Setup 6 用インストーラ定義（日本語 UI・スタートアップ・任意ファイアウォール許可） |
+| `.github/workflows/build-windows.yml` | GitHub Actions 上でテスト・EXE ビルド・スモーク確認・インストーラ生成を行う CI |
+| `scripts/generate_icon.py` | アプリ／トレイ用アイコン（`assets/icon.png`, `assets/icon.ico`）生成スクリプト |
 | `text_normalizer.py` | 数字・時刻・日付・助数詞・英語・マークダウンの日本語読み正規化 |
 | `pronunciation.json` | ユーザー読み辞書（ホットリロード対応） |
 | `test_text_normalizer.py` | `text_normalizer.py` の単体テスト |
+| `test_server.py` | MP3 バイトレベル検証・ユーザー領域設定・`/health` の単体テスト |
+| `scripts/fetch_lame.ps1` | Windows 用 `bin/lame.exe`（LAME 3.100.1）の SHA256 検証付き取得スクリプト |
+| `THIRD_PARTY_LICENSES.txt` | 同梱・取得するサードパーティバイナリ（LAME）のライセンス表記 |
 | `config.json` | ホスト・ポート・バックエンド・声質・MP3 出力設定 |
 | `start_tts.ps1` | バックエンド（WSL2）＋ブリッジのワンショット起動・終了スクリプト |
 | `start_tts.cmd` / `start_tts_irodori.cmd` / `start_tts_voicevox.cmd` | エクスプローラーからダブルクリック起動できるランチャー |
@@ -115,6 +153,18 @@ https://github.com/user-attachments/assets/e3bb846f-908a-405a-acf1-4aeb6ae9a698
   .\start_tts.ps1 -Backend voicevox -Speaker 8
   ```
 
+### Windows EXE（トレイ常駐 UI）のビルド・起動
+Python 未導入の環境向け、または黒い画面を出さずにタスクトレイ常駐させたい場合は、`--onedir` 形式の EXE をビルドして利用できます。
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/build_exe.ps1
+```
+ビルドが完了すると `dist/LocalTTSBridge/LocalTTSBridge.exe` が生成されます。
+- **通常起動（トレイ常駐）**: `dist\LocalTTSBridge\LocalTTSBridge.exe` をダブルクリックします。タスクトレイのアイコンを右クリックして、稼働ステータス確認・簡易設定（バックエンド切替、VOICEVOX 話者選択、ポート変更、LAN 公開設定）・読み辞書（`pronunciation.json`）編集・終了が行えます。
+- **ヘッドレス起動（CLI / 自動テスト向け）**:
+  ```powershell
+  .\dist\LocalTTSBridge\LocalTTSBridge.exe --headless
+  ```
+
 ### 手動起動
 事前にバックエンド（Irodori-TTS: `http://127.0.0.1:8088` または VOICEVOX: `http://127.0.0.1:50021`）を起動したうえで実行します。
 ```powershell
@@ -129,7 +179,8 @@ python server.py --backend voicevox --speaker 3
 ## HTTP API
 
 ### `GET /health`
-ブリッジおよび接続先バックエンドの稼働状態を JSON で返します。
+ブリッジおよび接続先バックエンドの稼働状態と診断情報（`version`・`mp3_encoder`・`config_path`・`pronunciation_path` 等）を JSON で返します。エンコーダが未検出の場合は `mp3_encoder` が `null` になります。
+> **注意**: `/health` はローカル環境（`127.0.0.1` 等）での利用・トラブルシュートを前提とした診断エンドポイントです（応答にローカルの設定ファイルパスが含まれます）。
 ```powershell
 curl.exe -s http://127.0.0.1:8080/health
 ```
@@ -144,11 +195,18 @@ curl.exe -s -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary "
 
 ## 設定と声質カスタマイズ (`config.json`)
 
-設定は `config.json` で行います。VOICEVOX を使う場合の最小構成は次の通りです（他のセクションは省略可）。
+設定ファイルは以下の優先順位で探索され、起動ログに実際に読み込んだパスが出力されます。
+1. `--config` 引数 または環境変数 `TTS_CONFIG` で明示指定されたパス
+2. ユーザーデータ領域（`%APPDATA%\LocalTTSBridge\config.json`、環境変数 `LOCAL_TTS_BRIDGE_DATA_DIR` で変更可）
+3. スクリプト隣の `config.json`（ユーザーデータ領域に未作成の場合、初回起動時にテンプレートとして自動コピーしてログ出力します）
+
+> **開発者向け**: リポジトリ直下の `config.json` を編集して動作確認する場合は、`%APPDATA%` 側の既存設定より優先させるため `python server.py --config config.json` のように `--config` を明示指定してください。
+
+VOICEVOX を使う場合の最小構成は次の通りです（他のセクションは省略可）。
 
 ```json
 {
-  "host": "0.0.0.0",
+  "host": "127.0.0.1",
   "port": 8080,
   "backend": "voicevox",
   "voicevox": {
@@ -157,6 +215,7 @@ curl.exe -s -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary "
   }
 }
 ```
+> デフォルトは同一 PC 内利用（`127.0.0.1`・ファイアウォール設定不要）です。M5Stack 等の LAN 上デバイスから接続する場合は、簡易設定の「LAN 公開（M5Stack ガジェット等から使う場合）」を ON にするか、`config.json` の `host` を `"0.0.0.0"` に変更してください（既存の `%APPDATA%\LocalTTSBridge\config.json` は上書きされません）。
 
 ### Irodori-TTS の声質カスタマイズ
 `irodori` セクションを編集することで、クライアント側を変更せずに声質や挙動を調整できます。
@@ -178,10 +237,10 @@ curl.exe -s -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary "
 
 ## 数字・英語の読み上げ正規化 (`pronunciation.json`)
 `config.json` で `"normalize_text": true` が有効な場合、TTS エンジン送信前に `text_normalizer.py` が数字・時刻・日付・助数詞・単位・英単語を自然な日本語読みへ変換します。
-- `pronunciation.json` に `"単語": "ヨミ"` を追加・保存すると、再起動なしで次のリクエストから即反映されます。
+- `pronunciation.json` は `config.json` と同じ優先順位（ユーザーデータ領域優先・未配置時は同梱辞書へフォールバック）で解決され、解決済みの実パスを監視して再起動なしで即反映されます。
 - 単体テスト実行:
   ```powershell
-  python test_text_normalizer.py -v
+  python -m unittest discover -v
   ```
 
 ---
@@ -213,7 +272,7 @@ curl.exe -s -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary "
 |---|---|
 | `/health` でエラーになる／バックエンドが down と出る | TTS エンジン（VOICEVOX 等）が起動しているか確認してください。ブリッジだけ起動しても音声合成はできません |
 | 「ポート 8080 が使用中」で起動できない | 他のアプリと競合しています。`config.json` の `port` を `8081` などに変え、クライアント側の接続先も合わせてください |
-| `/tts` でエラーになる／MP3 が生成されない | ffmpeg が使えるか確認してください（Windows 未導入の場合は WSL2 側の ffmpeg を自動利用します） |
+| `/tts` でエラーになる／MP3 が生成されない | `/health` の `mp3_encoder` を確認してください。`null` の場合は `powershell -ExecutionPolicy Bypass -File scripts/fetch_lame.ps1` で `bin/lame.exe` を取得するか、`lame` / `ffmpeg` を導入してください |
 | LAN のデバイスから繋がらない | 上記のファイアウォール設定と、PC 側のネットワークが「プライベートネットワーク」になっているかを確認してください |
 | Irodori-TTS の初回応答が遅い／タイムアウトする | 初回はモデル読み込みに時間がかかります。`config.json` の `warmup_on_start: true`（起動時ウォームアップ）を有効にしてください |
 | 数字や英語の読みがおかしい | `pronunciation.json` に `"単語": "ヨミ"` を追加すると、再起動なしで次のリクエストから反映されます |
@@ -225,6 +284,6 @@ curl.exe -s -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary "
 本プロジェクトのソースコードは [MIT License](LICENSE) のもとで公開されています。
 
 ### サードパーティ製品・生成音声に関する注意
-- 本プロジェクトは各 TTS エンジン（VOICEVOX / Irodori-TTS / OpenAI 互換 API 等）や `ffmpeg` の本体・モデル・音声データを同梱していません。
+- 本プロジェクトのリポジトリには各 TTS エンジン（VOICEVOX / Irodori-TTS / OpenAI 互換 API 等）や `lame` / `ffmpeg` のバイナリ本体・モデル・音声データを同梱していません。`scripts/fetch_lame.ps1` で取得または配布物に同梱する LAME バイナリのライセンス（LGPL）およびソース入手先については [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) を参照してください。
 - 本ブリッジ経由で生成された音声の利用条件・クレジット表記義務等については、接続先の各 TTS エンジンおよび音声モデルのライセンス・利用規約に従ってください。
 - 本書に記載されている製品名・サービス名等は、各社・各開発者の商標または登録商標です。本プロジェクトはこれらの公式プロジェクトではありません。
