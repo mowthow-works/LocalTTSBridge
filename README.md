@@ -35,7 +35,7 @@ VOICEVOX などの音声合成は、それぞれ使い方がバラバラです�
 
 ## クイックスタート（Desktop Mascot for Muse 利用者・非開発者向け）
 
-### A. インストーラ（`LocalTTSBridge-Setup.exe`）で導入する（推奨）
+### インストーラ（`LocalTTSBridge-Setup.exe`）で導入する（推奨）
 
 Python も WSL2 も不要です。
 
@@ -62,28 +62,6 @@ Python も WSL2 も不要です。
 4. **アンインストールと残存データについて**
    - Windows の「アプリと機能」またはスタートメニューからアンインストールできます。
    - 設定ファイル（`%APPDATA%\LocalTTSBridge`）および単体導入した VOICEVOX エンジン（`%LOCALAPPDATA%\LocalTTSBridge`）は再インストール時の引き継ぎのため残ります。完全に削除したい場合はこれら 2 フォルダを手動で削除してください。
-
-### B. ソースコードから VOICEVOX で最短に音を出す（開発者向け）
-
-初めての方は、VOICEVOX ルートが一番簡単です（WSL2 も GPU も不要）。
-
-1. **VOICEVOX を起動する** インストールした VOICEVOX を立ち上げておきます（エンジンが自動で起動します）。
-2. **ブリッジを起動する** このフォルダの `start_tts_voicevox.cmd` をダブルクリックします。黒い画面（コンソール）が開いてブリッジが起動します。終了はその画面で `Ctrl + C` です。
-3. **生きているか確認する** 別の PowerShell で次を実行し、`"status": "ok"` のような応答が返れば成功です。
-
-   ```
-   curl.exe -s http://127.0.0.1:8080/health
-   ```
-
-4. **音声を作ってみる** メモ帳で `test.txt` を新規作成し、「こんにちは、テストです。」と書いて **UTF-8** でこのフォルダに保存します。
-
-   ```
-   curl.exe -s -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary "@test.txt" http://127.0.0.1:8080/tts -o out.mp3
-   ```
-
-   `out.mp3` ができていれば成功です。再生して声が出るか確認してください。
-
-声を変えたい場合は `config.json` の `voicevox.speaker`（話者 ID）を変更します。話者 ID は VOICEVOX 側のキャラクター／スタイルに対応します。
 
 ---
 
@@ -142,6 +120,62 @@ CLI / 自動テスト向けには `--headless` モードもあります。
 .\LocalTTSBridge.exe --headless
 ```
 
+---
+
+## LAN 上のデバイス（M5Stack / ESP32 等）から接続する場合
+
+同じ Wi-Fi / LAN にいるデバイスから `http://<PCのIPアドレス>:8080/tts` で接続できます。
+
+1. 簡易設定で「LAN 公開（M5Stack ガジェット等から使う場合）」を ON にします（インストーラで「ファイアウォール許可」を選択済みの場合は、追加のファイアウォール設定は不要です）。
+2. PC の IP アドレスは、PowerShell で `ipconfig` を実行し、「IPv4 アドレス」で確認します。
+3. ファイアウォールを手動で設定する場合は、「Windows Defender ファイアウォール」→「受信の規則」→「新しい規則」→「ポート」→ TCP / 特定のローカルポート `8080` →「接続を許可する」→ プロファイルは **プライベートのみ** にチェック → 名前は任意（例: LocalTTSBridge）。
+4. **注意**: このブリッジに認証機能はありません。家庭内 LAN での利用を前提とし、ポートをインターネットへ公開しないでください。
+
+---
+
+## トラブルシューティング
+
+| 症状 | 確認すること |
+| --- | --- |
+| `/health` でエラーになる／バックエンドが down と出る | TTS エンジン（VOICEVOX 等）が起動しているか確認してください。ブリッジだけ起動しても音声合成はできません |
+| VOICEVOX の画面（エディタ）を閉じたら読み上げなくなった | エンジンも一緒に終了しています。簡易設定で「VOICEVOX エンジンを自動起動する」が ON か確認してください。ON なら次の読み上げリクエストで自動的に起こし直します |
+| ポータブル版 VOICEVOX でエンジンが自動起動しない | 簡易設定の「VOICEVOX エンジン (run.exe)」欄で `run.exe` の場所を指定してください（自動検出の対象は標準の配置先のみです） |
+| 「ポート 8080 が使用中」で起動できない | 他のアプリと競合しています。`config.json` の `port` を `8081` などに変え、クライアント側の接続先も合わせてください |
+| `/tts` でエラーになる／MP3 が生成されない | `/health` の `mp3_encoder` を確認してください。`null` の場合は `powershell -ExecutionPolicy Bypass -File scripts/fetch_lame.ps1` で `bin/lame.exe` を取得するか、`lame` / `ffmpeg` を導入してください |
+| LAN のデバイスから繋がらない | 簡易設定の「LAN 公開」が ON か、ファイアウォール設定と、PC 側のネットワークが「プライベートネットワーク」になっているかを確認してください |
+| Irodori-TTS の初回応答が遅い／タイムアウトする | 初回はモデル読み込みに時間がかかります。`config.json` の `warmup_on_start: true`（起動時ウォームアップ）を有効にしてください |
+| 数字や英語の読みがおかしい | `pronunciation.json` に `"単語": "ヨミ"` を追加すると、再起動なしで次のリクエストから反映されます |
+
+---
+
+## 開発者向け情報
+
+### ソースコードから VOICEVOX で最短に音を出す
+
+初めての方は、VOICEVOX ルートが一番簡単です（WSL2 も GPU も不要）。
+
+1. **VOICEVOX を起動する** インストールした VOICEVOX を立ち上げておきます（エンジンが自動で起動します）。
+2. **ブリッジを起動する** このフォルダの `start_tts_voicevox.cmd` をダブルクリックします。黒い画面（コンソール）が開いてブリッジが起動します。終了はその画面で `Ctrl + C` です。
+3. **生きているか確認する** 別の PowerShell で次を実行し、`"status": "ok"` のような応答が返れば成功です。
+
+   ```
+   curl.exe -s http://127.0.0.1:8080/health
+   ```
+
+4. **音声を作ってみる** メモ帳で `test.txt` を新規作成し、「こんにちは、テストです。」と書いて **UTF-8** でこのフォルダに保存します。
+
+   ```
+   curl.exe -s -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary "@test.txt" http://127.0.0.1:8080/tts -o out.mp3
+   ```
+
+   `out.mp3` ができていれば成功です。再生して声が出るか確認してください。
+
+声を変えたい場合は `config.json` の `voicevox.speaker`（話者 ID）を変更します。話者 ID は VOICEVOX 側のキャラクター／スタイルに対応します。
+
+---
+
+## 起動方法（開発者向け）
+
 ### Windows EXE を自分でビルドする（開発者向け）
 
 ```
@@ -181,55 +215,6 @@ python server.py
 # オプション例:
 python server.py --backend irodori --voice secretary
 python server.py --backend voicevox --speaker 3
-```
-
----
-
-## ファイル構成
-
-| ファイル | 役割 |
-| --- | --- |
-| `server.py` | 統一 HTTP TTS ブリッジサーバー本体（`POST /tts`, `GET /health`） |
-| `tray_app.py` | タスクトレイ常駐 UI・`tkinter` 簡易設定・`--headless` エントリーポイント |
-| `LocalTTSBridge.spec` | PyInstaller (`--onedir`) ビルド定義ファイル |
-| `requirements-gui.txt` | トレイ UI / EXE ビルド用の追加パッケージ一覧（`pystray`, `Pillow`, `pyinstaller`） |
-| `scripts/build_exe.ps1` | `bin/lame.exe` 取得＋PyInstaller ビルドを一括実行するスクリプト |
-| `scripts/build_installer.ps1` | EXE ビルド＋Inno Setup 6 で `LocalTTSBridge-Setup.exe` を生成するスクリプト |
-| `scripts/fetch_voicevox_engine.ps1` | 公式 VOICEVOX Engine（Windows CPU 単体版）を SHA256 検証付きで取得・展開するスクリプト |
-| `installer/LocalTTSBridge.iss` | Inno Setup 6 用インストーラ定義（日本語 UI・スタートアップ・任意ファイアウォール許可） |
-| `.github/workflows/build-windows.yml` | GitHub Actions 上でテスト・EXE ビルド・スモーク確認・インストーラ生成を行う CI |
-| `assets/icon.png` / `assets/icon.ico` | アプリ／トレイアイコン（緑丸＋白スピーカー） |
-| `text_normalizer.py` | 数字・時刻・日付・助数詞・英語・マークダウンの日本語読み正規化 |
-| `pronunciation.json` | ユーザー読み辞書（ホットリロード対応） |
-| `test_text_normalizer.py` | `text_normalizer.py` の単体テスト |
-| `test_server.py` | MP3 バイトレベル検証・ユーザー領域設定・`/health`・音量ゲインの単体テスト |
-| `scripts/fetch_lame.ps1` | Windows 用 `bin/lame.exe`（LAME 3.100.1）の SHA256 検証付き取得スクリプト |
-| `THIRD_PARTY_LICENSES.txt` | 同梱・取得するサードパーティ製品（LAME、pystray、Pillow 等）のライセンス表記 |
-| `config.json` | ホスト・ポート・バックエンド・音量・声質・MP3 出力設定 |
-| `start_tts.ps1` | バックエンド（WSL2）＋ブリッジのワンショット起動・終了スクリプト |
-| `start_tts.cmd` / `start_tts_irodori.cmd` / `start_tts_voicevox.cmd` | エクスプローラーからダブルクリック起動できるランチャー |
-| `colab/irodori_tts_server_colab.ipynb` | Google Colab（L4 / T4）で `Irodori-TTS-Server` を起動する比較実験用ノートブック |
-
----
-
-## HTTP API
-
-### `GET /health`
-
-ブリッジおよび接続先バックエンドの稼働状態と診断情報（`version`・`mp3_encoder`・`config_path`・`pronunciation_path` 等）を JSON で返します。エンコーダが未検出の場合は `mp3_encoder` が `null` になります。
-
-> **注意**: `/health` はローカル環境（`127.0.0.1` 等）での利用・トラブルシュートを前提とした診断エンドポイントです（応答にローカルの設定ファイルパスが含まれます）。
-
-```
-curl.exe -s http://127.0.0.1:8080/health
-```
-
-### `POST /tts`
-
-UTF-8 テキスト（`text/plain; charset=utf-8` または `application/json` の `{"text": "..."}`）を受け取り、`audio/mpeg`（16 kHz / mono / 64 kbps MP3）を返します。
-
-```
-curl.exe -s -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary "@test.txt" http://127.0.0.1:8080/tts -o out.mp3
 ```
 
 ---
@@ -307,6 +292,55 @@ VOICEVOX を使う場合の最小構成は次の通りです（他のセクシ�
 
 ---
 
+## HTTP API
+
+### `GET /health`
+
+ブリッジおよび接続先バックエンドの稼働状態と診断情報（`version`・`mp3_encoder`・`config_path`・`pronunciation_path` 等）を JSON で返します。エンコーダが未検出の場合は `mp3_encoder` が `null` になります。
+
+> **注意**: `/health` はローカル環境（`127.0.0.1` 等）での利用・トラブルシュートを前提とした診断エンドポイントです（応答にローカルの設定ファイルパスが含まれます）。
+
+```
+curl.exe -s http://127.0.0.1:8080/health
+```
+
+### `POST /tts`
+
+UTF-8 テキスト（`text/plain; charset=utf-8` または `application/json` の `{"text": "..."}`）を受け取り、`audio/mpeg`（16 kHz / mono / 64 kbps MP3）を返します。
+
+```
+curl.exe -s -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary "@test.txt" http://127.0.0.1:8080/tts -o out.mp3
+```
+
+---
+
+## ファイル構成
+
+| ファイル | 役割 |
+| --- | --- |
+| `server.py` | 統一 HTTP TTS ブリッジサーバー本体（`POST /tts`, `GET /health`） |
+| `tray_app.py` | タスクトレイ常駐 UI・`tkinter` 簡易設定・`--headless` エントリーポイント |
+| `LocalTTSBridge.spec` | PyInstaller (`--onedir`) ビルド定義ファイル |
+| `requirements-gui.txt` | トレイ UI / EXE ビルド用の追加パッケージ一覧（`pystray`, `Pillow`, `pyinstaller`） |
+| `scripts/build_exe.ps1` | `bin/lame.exe` 取得＋PyInstaller ビルドを一括実行するスクリプト |
+| `scripts/build_installer.ps1` | EXE ビルド＋Inno Setup 6 で `LocalTTSBridge-Setup.exe` を生成するスクリプト |
+| `scripts/fetch_voicevox_engine.ps1` | 公式 VOICEVOX Engine（Windows CPU 単体版）を SHA256 検証付きで取得・展開するスクリプト |
+| `installer/LocalTTSBridge.iss` | Inno Setup 6 用インストーラ定義（日本語 UI・スタートアップ・任意ファイアウォール許可） |
+| `.github/workflows/build-windows.yml` | GitHub Actions 上でテスト・EXE ビルド・スモーク確認・インストーラ生成を行う CI |
+| `assets/icon.png` / `assets/icon.ico` | アプリ／トレイアイコン（緑丸＋白スピーカー） |
+| `text_normalizer.py` | 数字・時刻・日付・助数詞・英語・マークダウンの日本語読み正規化 |
+| `pronunciation.json` | ユーザー読み辞書（ホットリロード対応） |
+| `test_text_normalizer.py` | `text_normalizer.py` の単体テスト |
+| `test_server.py` | MP3 バイトレベル検証・ユーザー領域設定・`/health`・音量ゲインの単体テスト |
+| `scripts/fetch_lame.ps1` | Windows 用 `bin/lame.exe`（LAME 3.100.1）の SHA256 検証付き取得スクリプト |
+| `THIRD_PARTY_LICENSES.txt` | 同梱・取得するサードパーティ製品（LAME、pystray、Pillow 等）のライセンス表記 |
+| `config.json` | ホスト・ポート・バックエンド・音量・声質・MP3 出力設定 |
+| `start_tts.ps1` | バックエンド（WSL2）＋ブリッジのワンショット起動・終了スクリプト |
+| `start_tts.cmd` / `start_tts_irodori.cmd` / `start_tts_voicevox.cmd` | エクスプローラーからダブルクリック起動できるランチャー |
+| `colab/irodori_tts_server_colab.ipynb` | Google Colab（L4 / T4）で `Irodori-TTS-Server` を起動する比較実験用ノートブック |
+
+---
+
 ## Irodori-TTS の手動セットアップ（WSL2・上級者向け）
 
 <details>
@@ -375,32 +409,6 @@ VOICEVOX を使う場合の最小構成は次の通りです（他のセクシ�
    ```
 
 3. 実験終了後は `Ctrl + C` で停止し、通常の `start_tts_irodori.cmd` でローカル運用へ戻ります。Colab 側は停止セルを実行しランタイムを接続解除してください。
-
----
-
-## LAN 上のデバイス（M5Stack / ESP32 等）から接続する場合
-
-同じ Wi-Fi / LAN にいるデバイスから `http://<PCのIPアドレス>:8080/tts` で接続できます。
-
-1. 簡易設定で「LAN 公開（M5Stack ガジェット等から使う場合）」を ON にします（インストーラで「ファイアウォール許可」を選択済みの場合は、追加のファイアウォール設定は不要です）。
-2. PC の IP アドレスは、PowerShell で `ipconfig` を実行し、「IPv4 アドレス」で確認します。
-3. ファイアウォールを手動で設定する場合は、「Windows Defender ファイアウォール」→「受信の規則」→「新しい規則」→「ポート」→ TCP / 特定のローカルポート `8080` →「接続を許可する」→ プロファイルは **プライベートのみ** にチェック → 名前は任意（例: LocalTTSBridge）。
-4. **注意**: このブリッジに認証機能はありません。家庭内 LAN での利用を前提とし、ポートをインターネットへ公開しないでください。
-
----
-
-## トラブルシューティング
-
-| 症状 | 確認すること |
-| --- | --- |
-| `/health` でエラーになる／バックエンドが down と出る | TTS エンジン（VOICEVOX 等）が起動しているか確認してください。ブリッジだけ起動しても音声合成はできません |
-| VOICEVOX の画面（エディタ）を閉じたら読み上げなくなった | エンジンも一緒に終了しています。簡易設定で「VOICEVOX エンジンを自動起動する」が ON か確認してください。ON なら次の読み上げリクエストで自動的に起こし直します |
-| ポータブル版 VOICEVOX でエンジンが自動起動しない | 簡易設定の「VOICEVOX エンジン (run.exe)」欄で `run.exe` の場所を指定してください（自動検出の対象は標準の配置先のみです） |
-| 「ポート 8080 が使用中」で起動できない | 他のアプリと競合しています。`config.json` の `port` を `8081` などに変え、クライアント側の接続先も合わせてください |
-| `/tts` でエラーになる／MP3 が生成されない | `/health` の `mp3_encoder` を確認してください。`null` の場合は `powershell -ExecutionPolicy Bypass -File scripts/fetch_lame.ps1` で `bin/lame.exe` を取得するか、`lame` / `ffmpeg` を導入してください |
-| LAN のデバイスから繋がらない | 簡易設定の「LAN 公開」が ON か、ファイアウォール設定と、PC 側のネットワークが「プライベートネットワーク」になっているかを確認してください |
-| Irodori-TTS の初回応答が遅い／タイムアウトする | 初回はモデル読み込みに時間がかかります。`config.json` の `warmup_on_start: true`（起動時ウォームアップ）を有効にしてください |
-| 数字や英語の読みがおかしい | `pronunciation.json` に `"単語": "ヨミ"` を追加すると、再起動なしで次のリクエストから反映されます |
 
 ---
 
