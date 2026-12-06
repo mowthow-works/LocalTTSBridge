@@ -267,6 +267,64 @@ class TestIrodoriSetup(unittest.TestCase):
         self.assertEqual(captured_payload["voice"], "none")
         self.assertEqual(captured_payload["irodori"]["caption"], "テスト用の明るい声")
 
+    def test_repair_venv_home_rewrites_junction_and_preserves_other_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv_dir = root / "server"
+            venv_dir = srv_dir / ".venv"
+            venv_dir.mkdir(parents=True)
+            real_py_dir = root / "cpython-3.10.22"
+            real_py_dir.mkdir()
+            py_name = "python.exe" if irodori_setup.os.name == "nt" else "python"
+            (real_py_dir / py_name).write_bytes(b"")
+
+            junction_path = str(root / "cpython-3.10-none")
+            cfg_path = venv_dir / "pyvenv.cfg"
+            original = (
+                f"home = {junction_path}\r\n"
+                "implementation = CPython\r\n"
+                "version_info = 3.10.22\r\n"
+                "include-system-site-packages = false\r\n"
+            )
+            cfg_path.write_bytes(original.encode("utf-8"))
+
+            with mock.patch("os.path.realpath", return_value=str(real_py_dir)):
+                changed = irodori_setup.repair_venv_home(srv_dir)
+
+            self.assertTrue(changed)
+            updated = cfg_path.read_bytes().decode("utf-8")
+            self.assertEqual(
+                updated,
+                f"home = {real_py_dir}\r\n"
+                "implementation = CPython\r\n"
+                "version_info = 3.10.22\r\n"
+                "include-system-site-packages = false\r\n",
+            )
+
+            # Second call is idempotent (already real path)
+            with mock.patch("os.path.realpath", return_value=str(real_py_dir)):
+                changed_again = irodori_setup.repair_venv_home(srv_dir)
+            self.assertFalse(changed_again)
+
+    def test_repair_venv_home_skips_when_python_missing_at_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv_dir = root / "server"
+            venv_dir = srv_dir / ".venv"
+            venv_dir.mkdir(parents=True)
+            missing_py_dir = root / "no-python-here"
+            missing_py_dir.mkdir()
+
+            cfg_path = venv_dir / "pyvenv.cfg"
+            original = f"home = {root / 'junction'}\nversion_info = 3.10.22\n"
+            cfg_path.write_bytes(original.encode("utf-8"))
+
+            with mock.patch("os.path.realpath", return_value=str(missing_py_dir)):
+                changed = irodori_setup.repair_venv_home(srv_dir)
+
+            self.assertFalse(changed)
+            self.assertEqual(cfg_path.read_bytes().decode("utf-8"), original)
+
 
 if __name__ == "__main__":
     unittest.main()

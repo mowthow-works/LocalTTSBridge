@@ -1,6 +1,6 @@
 # LocalTTSBridge
 
-![version](https://img.shields.io/badge/version-v0.3.0-blue)
+![version](https://img.shields.io/badge/version-v0.3.1-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 

@@ -409,6 +409,54 @@ def find_irodori_install(install_dir: Path | None = None) -> tuple[Path, Path] |
     return None
 
 
+def repair_venv_home(
+    server_dir: Path,
+    *,
+    on_log: Callable[[str], None] | None = None,
+) -> bool:
+    """Resolve junction/symlink in .venv/pyvenv.cfg `home = ...` to the real Python directory.
+
+    Windows junction traversal can fail in installer postinstall token contexts (os error 2).
+    Rewrites only the `home = ...` line while preserving all other lines and line endings.
+    Returns True if modified, False if already resolved, skipped, or failed.
+    """
+    def _log(msg: str) -> None:
+        if on_log is not None:
+            on_log(msg)
+        else:
+            print(msg, flush=True)
+
+    try:
+        cfg_path = server_dir / ".venv" / "pyvenv.cfg"
+        if not cfg_path.is_file():
+            return False
+
+        raw = cfg_path.read_bytes().decode("utf-8", errors="replace")
+        lines = raw.splitlines(keepends=True)
+        python_name = "python.exe" if os.name == "nt" else "python"
+        changed = False
+        new_lines: list[str] = []
+
+        for line in lines:
+            m = re.match(r"^(\s*home\s*=\s*)(.+?)(\r?\n?)$", line)
+            if m and not changed:
+                prefix, home_val, eol = m.group(1), m.group(2).strip(), m.group(3)
+                resolved = os.path.realpath(home_val)
+                if resolved != home_val and (Path(resolved) / python_name).is_file():
+                    new_lines.append(f"{prefix}{resolved}{eol}")
+                    changed = True
+                    _log(f"[irodori-setup] Repaired pyvenv.cfg home: {home_val} -> {resolved}")
+                    continue
+            new_lines.append(line)
+
+        if changed:
+            cfg_path.write_bytes("".join(new_lines).encode("utf-8"))
+        return changed
+    except Exception as exc:
+        _log(f"[irodori-setup] Warning: failed to repair pyvenv.cfg home: {exc}")
+        return False
+
+
 def cleanup_irodori_server(install_dir: Path | None = None) -> None:
     """Remove the managed irodori_server directory (used on cancel/failure or uninstall)."""
     root = install_dir if install_dir is not None else get_irodori_install_dir()
@@ -610,5 +658,6 @@ def install_irodori_server(
             raise RuntimeError(f"uv sync failed with exit code {rc}")
         elapsed = time.monotonic() - t0
         _log(f"[irodori-setup] uv sync completed in {elapsed:.1f}s")
+        repair_venv_home(server_dir, on_log=_log)
 
     return uv_exe.resolve(), server_dir.resolve()

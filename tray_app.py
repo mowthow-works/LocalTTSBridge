@@ -310,6 +310,10 @@ class BridgeServerController:
                 if installed is None:
                     return False
                 _uv_exe, server_dir = installed
+                try:
+                    irodori_setup.repair_venv_home(server_dir)
+                except Exception:
+                    pass
                 venv_python = server_dir / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
                 log_path = server_dir.parent / "irodori_server.log"
                 log_handle = None
