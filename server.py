@@ -34,7 +34,7 @@ from typing import Any
 from text_normalizer import TextNormalizer
 
 
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 APP_NAME = "LocalTTSBridge"
 
 
@@ -364,7 +364,11 @@ def wav_to_mp3(
     return proc.stdout
 
 
-def synth_voicevox(text: str, cfg: dict[str, Any], speaker_override: int | None = None) -> bytes:
+def _synth_voicevox_raw_wav(
+    text: str,
+    cfg: dict[str, Any],
+    speaker_override: int | None = None,
+) -> bytes:
     vv = cfg["voicevox"]
     base_url = vv["url"].rstrip("/")
     speaker = speaker_override if speaker_override is not None else int(vv.get("speaker", 3))
@@ -390,12 +394,15 @@ def synth_voicevox(text: str, cfg: dict[str, Any], speaker_override: int | None 
         method="POST",
     )
     with urllib.request.urlopen(req2, timeout=timeout) as resp:
-        wav_bytes = resp.read()
+        return resp.read()
 
+
+def synth_voicevox(text: str, cfg: dict[str, Any], speaker_override: int | None = None) -> bytes:
+    wav_bytes = _synth_voicevox_raw_wav(text, cfg, speaker_override=speaker_override)
     return wav_to_mp3(wav_bytes, cfg.get("mp3", {}), volume=get_effective_volume(cfg))
 
 
-def synth_irodori(
+def _synth_irodori_raw_wav(
     text: str,
     cfg: dict[str, Any],
     timeout_override: float | None = None,
@@ -445,12 +452,45 @@ def synth_irodori(
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        wav_bytes = resp.read()
+        return resp.read()
 
+
+def synth_irodori(
+    text: str,
+    cfg: dict[str, Any],
+    timeout_override: float | None = None,
+) -> bytes:
+    wav_bytes = _synth_irodori_raw_wav(text, cfg, timeout_override=timeout_override)
     return wav_to_mp3(wav_bytes, cfg.get("mp3", {}), volume=get_effective_volume(cfg))
 
 
-def synth_openai_compat(text: str, cfg: dict[str, Any]) -> bytes:
+def _decode_mp3_to_wav(mp3_bytes: bytes, app_dir: Path | None = None) -> bytes:
+    encoder_name, executable = detect_mp3_encoder(app_dir=app_dir)
+    if encoder_name is None or executable is None:
+        raise RuntimeError("MP3 decoder not found (lame/ffmpeg).")
+
+    if encoder_name in ("bundled-lame", "lame"):
+        cmd = [executable, "--silent", "--decode", "-", "-"]
+    elif encoder_name == "wsl-ffmpeg":
+        cmd = ["wsl", "--", "ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "mp3", "-i", "pipe:0", "-f", "wav", "pipe:1"]
+    else:
+        cmd = [executable, "-hide_banner", "-loglevel", "error", "-f", "mp3", "-i", "pipe:0", "-f", "wav", "pipe:1"]
+
+    run_kwargs: dict[str, Any] = {
+        "input": mp3_bytes,
+        "capture_output": True,
+        "timeout": 30,
+    }
+    if os.name == "nt":
+        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    proc = subprocess.run(cmd, **run_kwargs)
+    if proc.returncode != 0 or not proc.stdout:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"MP3->WAV decode failed (rc={proc.returncode}): {err}")
+    return proc.stdout
+
+
+def synth_openai_compat(text: str, cfg: dict[str, Any], *, response_format: str = "mp3") -> bytes:
     oa = cfg["openai_compat"]
     url = oa["url"]
     timeout = float(oa.get("timeout_sec", 60))
@@ -458,7 +498,7 @@ def synth_openai_compat(text: str, cfg: dict[str, Any]) -> bytes:
         "model": oa.get("model", "irodori-tts"),
         "input": text,
         "voice": oa.get("voice", "default"),
-        "response_format": "mp3",
+        "response_format": response_format,
     }
     headers = {"Content-Type": "application/json"}
     if oa.get("api_key"):
@@ -471,6 +511,61 @@ def synth_openai_compat(text: str, cfg: dict[str, Any]) -> bytes:
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
+
+
+def synthesize_audio(
+    text: str,
+    cfg: dict[str, Any],
+    *,
+    normalizer: TextNormalizer | None = None,
+    speaker_override: int | None = None,
+    output_format: str = "mp3",
+    timeout_override: float | None = None,
+    on_voicevox_unavailable=None,
+    on_irodori_unavailable=None,
+) -> bytes:
+    """Unified TTS synthesis pipeline shared by HTTP /tts and Settings preview playback."""
+    synth_text = normalizer.normalize(text) if (normalizer is not None and cfg.get("normalize_text", True)) else text
+    backend = cfg.get("backend", "voicevox")
+    vol = get_effective_volume(cfg)
+
+    if backend == "voicevox":
+        try:
+            raw_wav = _synth_voicevox_raw_wav(synth_text, cfg, speaker_override=speaker_override)
+        except urllib.error.URLError:
+            if on_voicevox_unavailable is not None and on_voicevox_unavailable():
+                raw_wav = _synth_voicevox_raw_wav(synth_text, cfg, speaker_override=speaker_override)
+            else:
+                raise
+        if output_format == "wav":
+            return apply_wav_gain(raw_wav, vol)
+        return wav_to_mp3(raw_wav, cfg.get("mp3", {}), volume=vol)
+
+    if backend == "irodori":
+        try:
+            raw_wav = _synth_irodori_raw_wav(synth_text, cfg, timeout_override=timeout_override)
+        except urllib.error.URLError:
+            if on_irodori_unavailable is not None and on_irodori_unavailable():
+                raw_wav = _synth_irodori_raw_wav(synth_text, cfg, timeout_override=timeout_override)
+            else:
+                raise
+        if output_format == "wav":
+            return apply_wav_gain(raw_wav, vol)
+        return wav_to_mp3(raw_wav, cfg.get("mp3", {}), volume=vol)
+
+    if backend == "openai_compat":
+        if output_format == "wav":
+            try:
+                data = synth_openai_compat(synth_text, cfg, response_format="wav")
+                if data[:4] == b"RIFF":
+                    return apply_wav_gain(data, vol)
+                return apply_wav_gain(_decode_mp3_to_wav(data), vol)
+            except Exception:
+                mp3_data = synth_openai_compat(synth_text, cfg, response_format="mp3")
+                return apply_wav_gain(_decode_mp3_to_wav(mp3_data), vol)
+        return synth_openai_compat(synth_text, cfg, response_format="mp3")
+
+    raise ValueError(f"unsupported backend: {backend}")
 
 
 def run_warmup(cfg: dict[str, Any]) -> None:
@@ -599,32 +694,16 @@ def make_handler(
 
             t0 = time.monotonic()
             backend = cfg.get("backend", "voicevox")
-            synth_text = text
-            if normalizer is not None and cfg.get("normalize_text", True):
-                synth_text = normalizer.normalize(text)
-                if synth_text != text:
-                    self.log_message("TTS normalized: %r -> %r", text, synth_text)
             try:
-                if backend == "voicevox":
-                    try:
-                        mp3_bytes = synth_voicevox(synth_text, cfg, speaker_override=speaker_override)
-                    except urllib.error.URLError:
-                        if on_voicevox_unavailable is not None and on_voicevox_unavailable():
-                            mp3_bytes = synth_voicevox(synth_text, cfg, speaker_override=speaker_override)
-                        else:
-                            raise
-                elif backend == "irodori":
-                    try:
-                        mp3_bytes = synth_irodori(synth_text, cfg)
-                    except urllib.error.URLError:
-                        if on_irodori_unavailable is not None and on_irodori_unavailable():
-                            mp3_bytes = synth_irodori(synth_text, cfg)
-                        else:
-                            raise
-                elif backend == "openai_compat":
-                    mp3_bytes = synth_openai_compat(synth_text, cfg)
-                else:
-                    raise ValueError(f"unsupported backend: {backend}")
+                mp3_bytes = synthesize_audio(
+                    text,
+                    cfg,
+                    normalizer=normalizer,
+                    speaker_override=speaker_override,
+                    output_format="mp3",
+                    on_voicevox_unavailable=on_voicevox_unavailable,
+                    on_irodori_unavailable=on_irodori_unavailable,
+                )
             except Exception as exc:
                 self.log_error("TTS error (%s): %s", backend, exc)
                 self._send_json(502, {"error": str(exc)})
