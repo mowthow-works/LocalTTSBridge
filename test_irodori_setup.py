@@ -3,11 +3,16 @@
 
 from __future__ import annotations
 
+import io
+import json
+import tempfile
 import unittest
+import wave
 from pathlib import Path
 from unittest import mock
 
 import irodori_setup
+import server
 import tray_app
 
 
@@ -142,6 +147,125 @@ class TestIrodoriSetup(unittest.TestCase):
             ok = ctrl.ensure_irodori_running(cfg, wait_sec=2.0)
             self.assertTrue(ok)
             mock_popen.assert_not_called()
+
+    def test_list_irodori_voices_local_fallback_without_spawning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            voices_dir = root / "server" / "voices"
+            voices_dir.mkdir(parents=True)
+            (voices_dir / "secretary.wav").write_bytes(b"RIFF")
+            (voices_dir / "hero.mp3").write_bytes(b"ID3")
+            (voices_dir / ".gitkeep").write_bytes(b"")
+
+            with mock.patch("urllib.request.urlopen", side_effect=OSError("not running")):
+                ids, src = irodori_setup.list_irodori_voices(install_dir=root)
+            self.assertEqual(src, "local")
+            self.assertEqual(ids, ["none", "hero", "secretary"])
+
+    def test_list_irodori_voices_from_running_api(self) -> None:
+        payload = json.dumps(
+            {"object": "list", "data": [{"id": "secretary"}, {"id": "none"}, {"id": "narrator"}]}
+        ).encode("utf-8")
+
+        class _FakeResp:
+            status = 200
+
+            def read(self) -> bytes:
+                return payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
+            ids, src = irodori_setup.list_irodori_voices("http://127.0.0.1:8088")
+        self.assertEqual(src, "api")
+        self.assertEqual(ids, ["none", "secretary", "narrator"])
+
+    def test_build_settings_config_preserves_hidden_backend_and_maps_none(self) -> None:
+        base = {
+            "host": "127.0.0.1",
+            "port": 8080,
+            "backend": "voicevox",
+            "volume": 1.0,
+            "voicevox": {"speaker": 8, "auto_start": True, "engine_path": "C:/vv/run.exe"},
+            "irodori": {"voice": "secretary", "caption": "old"},
+        }
+        updated = tray_app.build_settings_config(
+            base,
+            backend="irodori",
+            volume=1.35,
+            port=8081,
+            lan_expose=True,
+            vv_speaker=8,
+            vv_auto_start=True,
+            vv_engine_path="C:/vv/run.exe",
+            ir_voice=tray_app.IRODORI_NONE_DISPLAY,
+            ir_caption="新しい声質プロンプト",
+        )
+        self.assertEqual(updated["backend"], "irodori")
+        self.assertEqual(updated["port"], 8081)
+        self.assertEqual(updated["host"], "0.0.0.0")
+        self.assertEqual(updated["volume"], 1.35)
+        self.assertEqual(updated["irodori"]["voice"], "none")
+        self.assertEqual(updated["irodori"]["caption"], "新しい声質プロンプト")
+        # Hidden VOICEVOX fields remain intact
+        self.assertEqual(updated["voicevox"]["speaker"], 8)
+        self.assertEqual(updated["voicevox"]["engine_path"], "C:/vv/run.exe")
+
+    def test_check_test_playback_prereq_uninstalled_local_irodori(self) -> None:
+        cfg = {"backend": "irodori", "irodori": {"url": "http://127.0.0.1:8088/v1/audio/speech"}}
+        with mock.patch.object(irodori_setup, "probe_irodori_health", return_value=None), mock.patch.object(
+            irodori_setup, "find_irodori_install", return_value=None
+        ):
+            msg = tray_app.check_test_playback_prereq(cfg)
+        self.assertIsNotNone(msg)
+        assert msg is not None
+        self.assertIn("未導入", msg)
+
+    def test_synthesize_audio_wav_applies_caption_and_volume(self) -> None:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(b"\x10\x00" * 100)
+        sample_wav = buf.getvalue()
+
+        captured_payload: dict = {}
+
+        class _FakeResp:
+            def read(self) -> bytes:
+                return sample_wav
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        def _fake_urlopen(req, timeout=60):
+            captured_payload.update(json.loads(req.data.decode("utf-8")))
+            return _FakeResp()
+
+        cfg = {
+            "backend": "irodori",
+            "volume": 1.5,
+            "normalize_text": False,
+            "irodori": {
+                "url": "http://127.0.0.1:8088/v1/audio/speech",
+                "voice": "none",
+                "caption": "テスト用の明るい声",
+            },
+        }
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            out_wav = server.synthesize_audio("テスト", cfg, output_format="wav")
+
+        self.assertTrue(out_wav.startswith(b"RIFF"))
+        self.assertEqual(captured_payload["voice"], "none")
+        self.assertEqual(captured_payload["irodori"]["caption"], "テスト用の明るい声")
 
 
 if __name__ == "__main__":

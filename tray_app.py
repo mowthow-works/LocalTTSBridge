@@ -36,6 +36,8 @@ from text_normalizer import TextNormalizer
 VOICEVOX_DOWNLOAD_URL = "https://voicevox.hiroshiba.jp/"
 COLAB_GUIDE_URL = "https://github.com/mowthow-works/LocalTTSBridge#実験google-colabl4--t4-gpuへの一時切替"
 SINGLE_INSTANCE_MUTEX_NAME = "Local\\LocalTTSBridge_SingleInstance"
+IRODORI_NONE_DISPLAY = "none（なし・caption のみ）"
+DEFAULT_TEST_TEXT = "こんにちは、テストです。"
 
 
 def acquire_single_instance_mutex() -> int | None:
@@ -528,6 +530,97 @@ def _load_tray_icon_image():
     return img
 
 
+def irodori_voice_to_display(voice_id: str) -> str:
+    vid = (voice_id or "").strip()
+    if not vid or vid.lower() == "none":
+        return IRODORI_NONE_DISPLAY
+    return vid
+
+
+def irodori_display_to_voice(display: str) -> str:
+    val = (display or "").strip()
+    if not val or val == IRODORI_NONE_DISPLAY or val.lower() == "none":
+        return "none"
+    return val
+
+
+def build_settings_config(
+    base_cfg: dict[str, Any],
+    *,
+    backend: str,
+    volume: float,
+    port: int | None = None,
+    lan_expose: bool | None = None,
+    vv_speaker: int | None = None,
+    vv_auto_start: bool | None = None,
+    vv_engine_path: str | None = None,
+    ir_voice: str | None = None,
+    ir_caption: str | None = None,
+) -> dict[str, Any]:
+    """Return a deep-copied config dict updated with all UI variables (including hidden groups)."""
+    updated = json.loads(json.dumps(base_cfg))
+    updated["backend"] = backend.strip()
+    updated["volume"] = round(max(0.0, min(2.0, float(volume))), 2)
+    if port is not None:
+        updated["port"] = int(port)
+    if lan_expose is not None:
+        updated["host"] = "0.0.0.0" if lan_expose else "127.0.0.1"
+
+    vv = updated.setdefault("voicevox", {})
+    if vv_speaker is not None:
+        vv["speaker"] = int(vv_speaker)
+    if vv_auto_start is not None:
+        vv["auto_start"] = bool(vv_auto_start)
+    if vv_engine_path is not None:
+        vv["engine_path"] = vv_engine_path.strip()
+
+    ir = updated.setdefault("irodori", {})
+    if ir_voice is not None:
+        ir["voice"] = irodori_display_to_voice(ir_voice)
+    if ir_caption is not None:
+        ir["caption"] = ir_caption.strip()
+
+    return updated
+
+
+def check_test_playback_prereq(preview_cfg: dict[str, Any]) -> str | None:
+    """Return a user-friendly error message if local Irodori is neither running nor installed."""
+    if preview_cfg.get("backend") != "irodori":
+        return None
+    ir_url = str(preview_cfg.get("irodori", {}).get("url", "http://127.0.0.1:8088/v1/audio/speech"))
+    is_local = "127.0.0.1" in ir_url or "localhost" in ir_url
+    if not is_local:
+        return None
+    if irodori_setup.probe_irodori_health(ir_url, timeout=1.0) is not None:
+        return None
+    if irodori_setup.find_irodori_install() is None:
+        return (
+            "Irodori-TTS が未導入または未起動です。\n"
+            "トレイメニューの「Irodori-TTS 導入ウィザード...」から導入するか、"
+            "手動で Irodori-TTS-Server を起動してください。"
+        )
+    return None
+
+
+def play_wav_bytes(wav_bytes: bytes) -> None:
+    """Play PCM WAV bytes synchronously from memory using Windows winsound."""
+    if os.name != "nt":
+        raise RuntimeError("テスト再生は Windows 環境のみ対応しています。")
+    import winsound
+
+    winsound.PlaySound(wav_bytes, winsound.SND_MEMORY)
+
+
+def stop_wav_playback() -> None:
+    if os.name == "nt":
+        try:
+            import winsound
+
+            winsound.PlaySound(None, 0)
+        except Exception:
+            pass
+
+
 def open_settings_dialog(controller: BridgeServerController, on_saved=None) -> None:
     """Open the tkinter simple settings dialog."""
     import tkinter as tk
@@ -541,6 +634,11 @@ def open_settings_dialog(controller: BridgeServerController, on_saved=None) -> N
     vv_cfg = raw_cfg.setdefault("voicevox", {})
     vv_url = str(vv_cfg.get("url", "http://127.0.0.1:50021"))
     speakers = probe_voicevox_speakers(vv_url)
+
+    ir_cfg = raw_cfg.setdefault("irodori", {})
+    ir_url = str(ir_cfg.get("url", "http://127.0.0.1:8088/v1/audio/speech"))
+    ir_api_key = str(ir_cfg.get("api_key", ""))
+    ir_voices, ir_voice_source = irodori_setup.list_irodori_voices(ir_url, api_key=ir_api_key)
 
     root = tk.Tk()
     root.title(f"LocalTTSBridge 設定 (v{server.APP_VERSION})")
@@ -560,8 +658,9 @@ def open_settings_dialog(controller: BridgeServerController, on_saved=None) -> N
 
     frm = ttk.Frame(root, padding=16)
     frm.grid(row=0, column=0, sticky="nsew")
+    frm.columnconfigure(1, weight=1)
 
-    # Backend
+    # --- Common section (always visible) ---
     ttk.Label(frm, text="TTS バックエンド:").grid(row=0, column=0, sticky="w", pady=4)
     backend_var = tk.StringVar(value=str(raw_cfg.get("backend", "voicevox")))
     backend_cb = ttk.Combobox(
@@ -569,51 +668,14 @@ def open_settings_dialog(controller: BridgeServerController, on_saved=None) -> N
         textvariable=backend_var,
         values=("voicevox", "irodori", "openai_compat"),
         state="readonly",
-        width=28,
+        width=32,
     )
     backend_cb.grid(row=0, column=1, sticky="ew", pady=4, padx=(8, 0))
 
-    # VOICEVOX Speaker
-    ttk.Label(frm, text="VOICEVOX 話者:").grid(row=1, column=0, sticky="w", pady=4)
-    current_speaker = int(vv_cfg.get("speaker", 0))
-    speaker_var = tk.StringVar()
-
-    if speakers:
-        labels = [label for _, label in speakers]
-        id_by_label = {label: sid for sid, label in speakers}
-        selected = next((label for sid, label in speakers if sid == current_speaker), labels[0])
-        speaker_var.set(selected)
-        speaker_widget = ttk.Combobox(
-            frm,
-            textvariable=speaker_var,
-            values=labels,
-            state="readonly",
-            width=28,
-        )
-        speaker_widget.grid(row=1, column=1, sticky="ew", pady=4, padx=(8, 0))
-        vv_status_text = f"VOICEVOX 検出済み ({len(speakers)} スタイル)"
-    else:
-        id_by_label = {}
-        speaker_var.set(str(current_speaker))
-        speaker_widget = ttk.Entry(frm, textvariable=speaker_var, width=30)
-        speaker_widget.grid(row=1, column=1, sticky="ew", pady=4, padx=(8, 0))
-        vv_status_text = "VOICEVOX 未起動（話者 ID を数値で入力）"
-
-    vv_info_frame = ttk.Frame(frm)
-    vv_info_frame.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=(0, 6))
-    ttk.Label(vv_info_frame, text=vv_status_text, foreground="#555555").pack(side="left")
-    if not speakers:
-        ttk.Button(
-            vv_info_frame,
-            text="VOICEVOX を入手",
-            command=lambda: webbrowser.open(VOICEVOX_DOWNLOAD_URL),
-        ).pack(side="right", padx=(8, 0))
-
-    # Unified Volume slider (0.0 - 2.0, applied to all WAV-based backends)
-    ttk.Label(frm, text="音量:").grid(row=3, column=0, sticky="w", pady=4)
+    ttk.Label(frm, text="音量:").grid(row=1, column=0, sticky="w", pady=4)
     vol_var = tk.DoubleVar(value=server.get_effective_volume(raw_cfg))
     vol_frame = ttk.Frame(frm)
-    vol_frame.grid(row=3, column=1, sticky="ew", pady=4, padx=(8, 0))
+    vol_frame.grid(row=1, column=1, sticky="ew", pady=4, padx=(8, 0))
     vol_val_label = ttk.Label(vol_frame, text=f"{vol_var.get():.2f}", width=5)
     vol_val_label.pack(side="right", padx=(6, 0))
 
@@ -629,35 +691,67 @@ def open_settings_dialog(controller: BridgeServerController, on_saved=None) -> N
         command=_on_vol_change,
     ).pack(side="left", fill="x", expand=True)
 
-    # Port
-    ttk.Label(frm, text="待ち受けポート:").grid(row=4, column=0, sticky="w", pady=4)
+    ttk.Label(frm, text="待ち受けポート:").grid(row=2, column=0, sticky="w", pady=4)
     port_var = tk.StringVar(value=str(raw_cfg.get("port", 8080)))
-    ttk.Entry(frm, textvariable=port_var, width=12).grid(row=4, column=1, sticky="w", pady=4, padx=(8, 0))
+    ttk.Entry(frm, textvariable=port_var, width=12).grid(row=2, column=1, sticky="w", pady=4, padx=(8, 0))
 
-    # LAN Expose toggle
     lan_var = tk.BooleanVar(value=(str(raw_cfg.get("host", "127.0.0.1")) == "0.0.0.0"))
     ttk.Checkbutton(
         frm,
         text="LAN 公開（M5Stack ガジェット等から使う場合）",
         variable=lan_var,
-    ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(8, 4))
+    ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 8))
 
-    # VOICEVOX auto-start toggle
+    # --- Backend-specific group: VOICEVOX ---
+    vv_group = ttk.LabelFrame(frm, text="VOICEVOX 設定", padding=10)
+    vv_group.columnconfigure(1, weight=1)
+
+    ttk.Label(vv_group, text="話者:").grid(row=0, column=0, sticky="w", pady=4)
+    current_speaker = int(vv_cfg.get("speaker", 0))
+    speaker_var = tk.StringVar()
+    if speakers:
+        labels = [label for _, label in speakers]
+        id_by_label = {label: sid for sid, label in speakers}
+        selected = next((label for sid, label in speakers if sid == current_speaker), labels[0])
+        speaker_var.set(selected)
+        speaker_widget = ttk.Combobox(
+            vv_group,
+            textvariable=speaker_var,
+            values=labels,
+            state="readonly",
+            width=30,
+        )
+        speaker_widget.grid(row=0, column=1, sticky="ew", pady=4, padx=(8, 0))
+        vv_status_text = f"VOICEVOX 検出済み ({len(speakers)} スタイル)"
+    else:
+        id_by_label = {}
+        speaker_var.set(str(current_speaker))
+        speaker_widget = ttk.Entry(vv_group, textvariable=speaker_var, width=32)
+        speaker_widget.grid(row=0, column=1, sticky="ew", pady=4, padx=(8, 0))
+        vv_status_text = "VOICEVOX 未起動（話者 ID を数値で入力）"
+
+    vv_info_frame = ttk.Frame(vv_group)
+    vv_info_frame.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=(0, 4))
+    ttk.Label(vv_info_frame, text=vv_status_text, foreground="#555555").pack(side="left")
+    if not speakers:
+        ttk.Button(
+            vv_info_frame,
+            text="VOICEVOX を入手",
+            command=lambda: webbrowser.open(VOICEVOX_DOWNLOAD_URL),
+        ).pack(side="right", padx=(8, 0))
+
     vv_auto_var = tk.BooleanVar(value=bool(vv_cfg.get("auto_start", True)))
-    vv_auto_cb = ttk.Checkbutton(
-        frm,
+    ttk.Checkbutton(
+        vv_group,
         text="VOICEVOX エンジンを自動起動する",
         variable=vv_auto_var,
-    )
-    vv_auto_cb.grid(row=6, column=0, columnspan=2, sticky="w", pady=(2, 4))
+    ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(2, 4))
 
-    # VOICEVOX engine_path (optional, for portable installs)
-    ttk.Label(frm, text="VOICEVOX run.exe:").grid(row=7, column=0, sticky="w", pady=4)
+    ttk.Label(vv_group, text="run.exe:").grid(row=3, column=0, sticky="w", pady=4)
     vv_path_var = tk.StringVar(value=str(vv_cfg.get("engine_path", "")))
-    vv_path_frame = ttk.Frame(frm)
-    vv_path_frame.grid(row=7, column=1, sticky="ew", pady=4, padx=(8, 0))
-    vv_path_entry = ttk.Entry(vv_path_frame, textvariable=vv_path_var, width=22)
-    vv_path_entry.pack(side="left", fill="x", expand=True)
+    vv_path_frame = ttk.Frame(vv_group)
+    vv_path_frame.grid(row=3, column=1, sticky="ew", pady=4, padx=(8, 0))
+    ttk.Entry(vv_path_frame, textvariable=vv_path_var, width=22).pack(side="left", fill="x", expand=True)
 
     def _browse_vv_exe() -> None:
         chosen = filedialog.askopenfilename(
@@ -668,32 +762,205 @@ def open_settings_dialog(controller: BridgeServerController, on_saved=None) -> N
         if chosen:
             vv_path_var.set(chosen)
 
-    vv_browse_btn = ttk.Button(vv_path_frame, text="参照...", command=_browse_vv_exe, width=7)
-    vv_browse_btn.pack(side="right", padx=(4, 0))
+    ttk.Button(vv_path_frame, text="参照...", command=_browse_vv_exe, width=7).pack(side="right", padx=(4, 0))
 
-    def _sync_backend_widgets(*_args) -> None:
-        is_vv = backend_var.get().strip() == "voicevox"
-        if is_vv:
-            speaker_widget.config(state="readonly" if speakers else "normal")
-            vv_auto_cb.config(state="normal")
-            vv_path_entry.config(state="normal")
-            vv_browse_btn.config(state="normal")
+    # --- Backend-specific group: Irodori-TTS ---
+    ir_group = ttk.LabelFrame(frm, text="Irodori-TTS 設定", padding=10)
+    ir_group.columnconfigure(1, weight=1)
+
+    ttk.Label(ir_group, text="参照音声 (voice):").grid(row=0, column=0, sticky="w", pady=4)
+    current_ir_voice = str(ir_cfg.get("voice", "none")).strip() or "none"
+    ir_voice_var = tk.StringVar(value=irodori_voice_to_display(current_ir_voice))
+
+    def _build_voice_values(voice_ids: list[str], keep_id: str) -> list[str]:
+        vals: list[str] = []
+        for vid in voice_ids:
+            disp = irodori_voice_to_display(vid)
+            if disp not in vals:
+                vals.append(disp)
+        cur_disp = irodori_voice_to_display(keep_id)
+        if cur_disp not in vals:
+            vals.append(cur_disp)
+        return vals
+
+    ir_voice_frame = ttk.Frame(ir_group)
+    ir_voice_frame.grid(row=0, column=1, sticky="ew", pady=4, padx=(8, 0))
+    ir_voice_cb = ttk.Combobox(
+        ir_voice_frame,
+        textvariable=ir_voice_var,
+        values=_build_voice_values(ir_voices, current_ir_voice),
+        state="normal",
+        width=24,
+    )
+    ir_voice_cb.pack(side="left", fill="x", expand=True)
+
+    ir_source_var = tk.StringVar()
+
+    def _update_ir_source_label(src: str, count: int) -> None:
+        if src == "api":
+            ir_source_var.set(f"起動中サーバーから取得 ({max(0, count - 1)} 件の参照音声)")
+        elif src == "local":
+            ir_source_var.set(f"ローカル voices フォルダから取得 ({max(0, count - 1)} 件)")
         else:
-            speaker_widget.config(state="disabled")
-            vv_auto_cb.config(state="disabled")
-            vv_path_entry.config(state="disabled")
-            vv_browse_btn.config(state="disabled")
+            ir_source_var.set("参照音声ファイル未検出（none または手入力可）")
 
-    backend_cb.bind("<<ComboboxSelected>>", _sync_backend_widgets)
-    _sync_backend_widgets()
+    _update_ir_source_label(ir_voice_source, len(ir_voices))
+
+    def _reload_ir_voices() -> None:
+        ids, src = irodori_setup.list_irodori_voices(ir_url, api_key=ir_api_key)
+        cur_id = irodori_display_to_voice(ir_voice_var.get())
+        ir_voice_cb.configure(values=_build_voice_values(ids, cur_id))
+        _update_ir_source_label(src, len(ids))
+
+    ttk.Button(ir_voice_frame, text="再読込", command=_reload_ir_voices, width=7).pack(side="right", padx=(4, 0))
+    ttk.Label(ir_group, textvariable=ir_source_var, foreground="#555555").grid(
+        row=1, column=1, sticky="w", padx=(8, 0), pady=(0, 6)
+    )
+
+    ttk.Label(ir_group, text="声質 (caption):").grid(row=2, column=0, sticky="nw", pady=4)
+    ir_caption_text = tk.Text(ir_group, height=3, width=36, wrap="word", font=("", 9))
+    ir_caption_text.insert("1.0", str(ir_cfg.get("caption", "")))
+    ir_caption_text.grid(row=2, column=1, sticky="ew", pady=4, padx=(8, 0))
+
+    # --- Dynamic backend group switching ---
+    def _sync_backend_groups(*_args) -> None:
+        b = backend_var.get().strip()
+        vv_group.grid_remove()
+        ir_group.grid_remove()
+        if b == "voicevox":
+            vv_group.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        elif b == "irodori":
+            ir_group.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        root.update_idletasks()
+
+    backend_cb.bind("<<ComboboxSelected>>", _sync_backend_groups)
+    _sync_backend_groups()
+
+    # --- Test Utterance & Playback (shared across all backends) ---
+    test_group = ttk.LabelFrame(frm, text="テスト発話（保存前の設定で試聴）", padding=10)
+    test_group.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+    test_group.columnconfigure(0, weight=1)
+
+    test_text_var = tk.StringVar(value="")
+    test_entry = ttk.Entry(test_group, textvariable=test_text_var, width=34)
+    test_entry.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+
+    test_status_var = tk.StringVar(value=f"空欄時は「{DEFAULT_TEST_TEXT}」を再生します")
+    test_btn = ttk.Button(test_group, text="テスト再生", width=12)
+    test_btn.grid(row=0, column=1, sticky="e", padx=(8, 0), pady=(0, 4))
+    ttk.Label(test_group, textvariable=test_status_var, foreground="#555555", wraplength=380).grid(
+        row=1, column=0, columnspan=2, sticky="w"
+    )
+
+    test_state = {"active": False}
+
+    def _collect_speaker_val(*, strict: bool) -> int | None:
+        sp_raw = speaker_var.get().strip()
+        if sp_raw in id_by_label:
+            return id_by_label[sp_raw]
+        try:
+            return int(sp_raw)
+        except ValueError:
+            if strict:
+                raise
+            return int(vv_cfg.get("speaker", 0))
+
+    def _set_test_ui(active: bool, status_text: str) -> None:
+        if not root.winfo_exists():
+            return
+        test_state["active"] = active
+        test_btn.configure(state="disabled" if active else "normal")
+        test_status_var.set(status_text)
+
+    def _on_test_play() -> None:
+        if test_state["active"]:
+            return
+        utterance = test_text_var.get().strip() or DEFAULT_TEST_TEXT
+        preview_cfg = build_settings_config(
+            raw_cfg,
+            backend=backend_var.get().strip(),
+            volume=float(vol_var.get()),
+            vv_speaker=_collect_speaker_val(strict=False),
+            vv_auto_start=bool(vv_auto_var.get()),
+            vv_engine_path=vv_path_var.get(),
+            ir_voice=ir_voice_var.get(),
+            ir_caption=ir_caption_text.get("1.0", "end-1c"),
+        )
+
+        prereq_err = check_test_playback_prereq(preview_cfg)
+        if prereq_err is not None:
+            messagebox.showwarning("テスト再生できません", prereq_err, parent=root)
+            return
+
+        _set_test_ui(True, "準備中...")
+
+        def _worker() -> None:
+            try:
+                backend_name = preview_cfg.get("backend", "voicevox")
+                if backend_name == "voicevox" and probe_voicevox_speakers(vv_url, timeout=0.8) is None:
+                    root.after(0, lambda: _set_test_ui(True, "VOICEVOX エンジン起動中..."))
+                elif backend_name == "irodori" and irodori_setup.probe_irodori_health(ir_url, timeout=0.8) is None:
+                    root.after(
+                        0,
+                        lambda: _set_test_ui(
+                            True,
+                            "Irodori-TTS 起動中...（初回はモデル取得で数分かかる場合があります）",
+                        ),
+                    )
+
+                norm = None
+                if preview_cfg.get("normalize_text", True):
+                    dict_name = str(preview_cfg.get("pronunciation_dict") or "pronunciation.json")
+                    dict_path = controller.pronunciation_path or server.resolve_pronunciation_path(
+                        dict_name, cfg_path
+                    )
+                    norm = TextNormalizer(dict_path)
+
+                root.after(0, lambda: _set_test_ui(True, "音声を生成中..."))
+                test_timeout = (
+                    float(preview_cfg.get("irodori", {}).get("warmup_timeout_sec", 300))
+                    if backend_name == "irodori"
+                    else None
+                )
+                wav_bytes = server.synthesize_audio(
+                    utterance,
+                    preview_cfg,
+                    normalizer=norm,
+                    output_format="wav",
+                    timeout_override=test_timeout,
+                    on_voicevox_unavailable=lambda: controller.ensure_voicevox_running(preview_cfg, wait_sec=30.0),
+                    on_irodori_unavailable=lambda: controller.ensure_irodori_running(preview_cfg, wait_sec=60.0),
+                )
+                root.after(0, lambda: _set_test_ui(True, "再生中..."))
+                play_wav_bytes(wav_bytes)
+                root.after(0, lambda: _set_test_ui(False, "再生完了"))
+            except Exception as exc:
+                err_msg = str(exc)
+                root.after(0, lambda: _set_test_ui(False, f"エラー: {err_msg[:80]}"))
+                root.after(
+                    0,
+                    lambda: messagebox.showerror("テスト再生エラー", f"音声の生成または再生に失敗しました:\n{err_msg}", parent=root)
+                    if root.winfo_exists()
+                    else None,
+                )
+
+        threading.Thread(target=_worker, name="SettingsTestPlay", daemon=True).start()
+
+    test_btn.configure(command=_on_test_play)
 
     # Config path display
     ttk.Label(
         frm,
         text=f"設定ファイル: {cfg_path}",
         foreground="#666666",
-        wraplength=380,
-    ).grid(row=8, column=0, columnspan=2, sticky="w", pady=(8, 8))
+        wraplength=420,
+    ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(2, 8))
+
+    def _on_close() -> None:
+        stop_wav_playback()
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", _on_close)
 
     def _on_save() -> None:
         try:
@@ -704,26 +971,28 @@ def open_settings_dialog(controller: BridgeServerController, on_saved=None) -> N
             messagebox.showerror("入力エラー", str(exc), parent=root)
             return
 
-        sp_raw = speaker_var.get().strip()
-        if sp_raw in id_by_label:
-            speaker_val = id_by_label[sp_raw]
-        else:
-            try:
-                speaker_val = int(sp_raw)
-            except ValueError:
-                messagebox.showerror("入力エラー", "VOICEVOX 話者 ID は整数で入力してください。", parent=root)
-                return
+        selected_backend = backend_var.get().strip()
+        try:
+            speaker_val = _collect_speaker_val(strict=(selected_backend == "voicevox"))
+        except ValueError:
+            messagebox.showerror("入力エラー", "VOICEVOX 話者 ID は整数で入力してください。", parent=root)
+            return
 
-        raw_cfg["backend"] = backend_var.get().strip()
-        raw_cfg["port"] = port_val
-        raw_cfg["host"] = "0.0.0.0" if lan_var.get() else "127.0.0.1"
-        raw_cfg["volume"] = round(float(vol_var.get()), 2)
-        raw_cfg.setdefault("voicevox", {})["speaker"] = speaker_val
-        raw_cfg["voicevox"]["auto_start"] = bool(vv_auto_var.get())
-        raw_cfg["voicevox"]["engine_path"] = vv_path_var.get().strip()
+        updated_cfg = build_settings_config(
+            raw_cfg,
+            backend=selected_backend,
+            volume=float(vol_var.get()),
+            port=port_val,
+            lan_expose=bool(lan_var.get()),
+            vv_speaker=speaker_val,
+            vv_auto_start=bool(vv_auto_var.get()),
+            vv_engine_path=vv_path_var.get(),
+            ir_voice=ir_voice_var.get(),
+            ir_caption=ir_caption_text.get("1.0", "end-1c"),
+        )
 
         try:
-            saved_path = controller.save_config(raw_cfg)
+            controller.save_config(updated_cfg)
         except Exception as exc:
             messagebox.showerror("保存エラー", f"設定の保存に失敗しました:\n{exc}", parent=root)
             return
@@ -734,6 +1003,7 @@ def open_settings_dialog(controller: BridgeServerController, on_saved=None) -> N
         controller._backend_override = None
         controller._speaker_override = None
 
+        stop_wav_playback()
         ok = controller.restart()
         if on_saved:
             on_saved()
@@ -747,8 +1017,8 @@ def open_settings_dialog(controller: BridgeServerController, on_saved=None) -> N
             )
 
     btn_frame = ttk.Frame(frm)
-    btn_frame.grid(row=9, column=0, columnspan=2, sticky="e", pady=(8, 0))
-    ttk.Button(btn_frame, text="キャンセル", command=root.destroy).pack(side="right", padx=(8, 0))
+    btn_frame.grid(row=7, column=0, columnspan=2, sticky="e", pady=(4, 0))
+    ttk.Button(btn_frame, text="キャンセル", command=_on_close).pack(side="right", padx=(8, 0))
     ttk.Button(btn_frame, text="保存して再起動", command=_on_save).pack(side="right")
 
     root.mainloop()

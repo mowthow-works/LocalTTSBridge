@@ -323,6 +323,81 @@ def probe_irodori_health(base_url: str = "http://127.0.0.1:8088", timeout: float
     return None
 
 
+IRODORI_VOICE_EXTENSIONS = {
+    ".wav",
+    ".flac",
+    ".mp3",
+    ".m4a",
+    ".ogg",
+    ".opus",
+    ".aac",
+    ".webm",
+    ".pt",
+    ".pth",
+}
+
+
+def list_irodori_voices(
+    base_url: str = "http://127.0.0.1:8088",
+    *,
+    api_key: str = "",
+    timeout: float = 1.5,
+    install_dir: Path | None = None,
+) -> tuple[list[str], str]:
+    """Discover available Irodori reference voice IDs without ever starting the server.
+
+    1. If Irodori-TTS-Server is already running, query GET /v1/audio/voices.
+    2. Otherwise scan local <install_dir>/server/voices/ for audio/latent files.
+    Always includes "none" first. Returns (voice_ids, source) where source is
+    "api", "local", or "none_only".
+    """
+    u = base_url.rstrip("/")
+    if u.endswith("/v1/audio/speech"):
+        u = u[: -len("/v1/audio/speech")]
+    voices_url = f"{u}/v1/audio/voices"
+
+    headers = {"User-Agent": "LocalTTSBridge/1.0"}
+    if api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    try:
+        req = urllib.request.Request(voices_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                payload = json.loads(resp.read().decode("utf-8"))
+                raw_items = payload.get("data", []) if isinstance(payload, dict) else []
+                ids: list[str] = ["none"]
+                for item in raw_items:
+                    if isinstance(item, dict) and item.get("id"):
+                        vid = str(item["id"]).strip()
+                        if vid and vid not in ids:
+                            ids.append(vid)
+                return ids, "api"
+    except Exception:
+        pass
+
+    root = install_dir if install_dir is not None else get_irodori_install_dir()
+    voices_dir = root / "server" / "voices"
+    found: list[str] = ["none"]
+    if voices_dir.is_dir():
+        for entry in sorted(voices_dir.iterdir(), key=lambda p: p.name.lower()):
+            if not entry.is_file():
+                continue
+            name = entry.name
+            if name.endswith(".speaker.safetensors"):
+                vid = name[: -len(".speaker.safetensors")]
+            elif entry.suffix.lower() in IRODORI_VOICE_EXTENSIONS:
+                vid = entry.stem
+            else:
+                continue
+            if vid and re.match(r"^[A-Za-z0-9_-]+$", vid) and vid not in found:
+                found.append(vid)
+        if len(found) > 1:
+            return found, "local"
+
+    return found, "none_only"
+
+
 def find_irodori_install(install_dir: Path | None = None) -> tuple[Path, Path] | None:
     """Return (uv_exe, server_dir) if Windows-native Irodori-TTS-Server is installed."""
     root = install_dir if install_dir is not None else get_irodori_install_dir()
