@@ -267,7 +267,7 @@ class TestIrodoriSetup(unittest.TestCase):
         self.assertEqual(captured_payload["voice"], "none")
         self.assertEqual(captured_payload["irodori"]["caption"], "テスト用の明るい声")
 
-    def test_repair_venv_home_rewrites_junction_and_preserves_other_lines(self) -> None:
+    def test_resolve_venv_python_via_readlink_without_mutating_cfg(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             srv_dir = root / "server"
@@ -280,33 +280,21 @@ class TestIrodoriSetup(unittest.TestCase):
 
             junction_path = str(root / "cpython-3.10-none")
             cfg_path = venv_dir / "pyvenv.cfg"
-            original = (
-                f"home = {junction_path}\r\n"
-                "implementation = CPython\r\n"
-                "version_info = 3.10.22\r\n"
-                "include-system-site-packages = false\r\n"
-            )
+            original = f"home = {junction_path}\r\nversion_info = 3.10.22\r\n"
             cfg_path.write_bytes(original.encode("utf-8"))
 
-            with mock.patch("os.path.realpath", return_value=str(real_py_dir)):
-                changed = irodori_setup.repair_venv_home(srv_dir)
+            with mock.patch("os.readlink", return_value=f"\\\\?\\{real_py_dir}"), mock.patch(
+                "os.path.realpath", side_effect=OSError("WinError 448")
+            ):
+                py_exe, extra_env = irodori_setup.resolve_venv_python(srv_dir)
 
-            self.assertTrue(changed)
-            updated = cfg_path.read_bytes().decode("utf-8")
-            self.assertEqual(
-                updated,
-                f"home = {real_py_dir}\r\n"
-                "implementation = CPython\r\n"
-                "version_info = 3.10.22\r\n"
-                "include-system-site-packages = false\r\n",
-            )
+            self.assertEqual(py_exe, real_py_dir / py_name)
+            self.assertIn("__PYVENV_LAUNCHER__", extra_env)
+            self.assertEqual(extra_env["VIRTUAL_ENV"], str(venv_dir))
+            # pyvenv.cfg must remain untouched (read-only resolution)
+            self.assertEqual(cfg_path.read_bytes().decode("utf-8"), original)
 
-            # Second call is idempotent (already real path)
-            with mock.patch("os.path.realpath", return_value=str(real_py_dir)):
-                changed_again = irodori_setup.repair_venv_home(srv_dir)
-            self.assertFalse(changed_again)
-
-    def test_repair_venv_home_skips_when_python_missing_at_target(self) -> None:
+    def test_resolve_venv_python_falls_back_when_target_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             srv_dir = root / "server"
@@ -316,14 +304,15 @@ class TestIrodoriSetup(unittest.TestCase):
             missing_py_dir.mkdir()
 
             cfg_path = venv_dir / "pyvenv.cfg"
-            original = f"home = {root / 'junction'}\nversion_info = 3.10.22\n"
-            cfg_path.write_bytes(original.encode("utf-8"))
+            cfg_path.write_text(f"home = {missing_py_dir}\n", encoding="utf-8")
 
-            with mock.patch("os.path.realpath", return_value=str(missing_py_dir)):
-                changed = irodori_setup.repair_venv_home(srv_dir)
+            with mock.patch("os.readlink", side_effect=OSError("not a link")):
+                py_exe, extra_env = irodori_setup.resolve_venv_python(srv_dir)
 
-            self.assertFalse(changed)
-            self.assertEqual(cfg_path.read_bytes().decode("utf-8"), original)
+            scripts_name = "Scripts" if irodori_setup.os.name == "nt" else "bin"
+            py_name = "python.exe" if irodori_setup.os.name == "nt" else "python"
+            self.assertEqual(py_exe, venv_dir / scripts_name / py_name)
+            self.assertEqual(extra_env, {})
 
 
 if __name__ == "__main__":

@@ -409,52 +409,60 @@ def find_irodori_install(install_dir: Path | None = None) -> tuple[Path, Path] |
     return None
 
 
-def repair_venv_home(
-    server_dir: Path,
-    *,
-    on_log: Callable[[str], None] | None = None,
-) -> bool:
-    """Resolve junction/symlink in .venv/pyvenv.cfg `home = ...` to the real Python directory.
+def resolve_venv_python(server_dir: Path) -> tuple[Path, dict[str, str]]:
+    """Resolve the real Python executable behind a uv .venv without invoking uv trampoline.
 
-    Windows junction traversal can fail in installer postinstall token contexts (os error 2).
-    Rewrites only the `home = ...` line while preserving all other lines and line endings.
-    Returns True if modified, False if already resolved, skipped, or failed.
+    Reads .venv/pyvenv.cfg `home = ...` in read-only mode (never mutates pyvenv.cfg) and
+    resolves junctions via os.readlink() first (safe even under EnforceRedirectionTrust = 1,
+    where os.path.realpath() fails with WinError 448).
+    Returns (python_exe, extra_env). Falls back to (.venv/Scripts/python.exe, {}) on any issue.
     """
-    def _log(msg: str) -> None:
-        if on_log is not None:
-            on_log(msg)
-        else:
-            print(msg, flush=True)
+    venv_dir = server_dir / ".venv"
+    scripts_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+    python_name = "python.exe" if os.name == "nt" else "python"
+    venv_python = scripts_dir / python_name
+    cfg_path = venv_dir / "pyvenv.cfg"
 
     try:
-        cfg_path = server_dir / ".venv" / "pyvenv.cfg"
         if not cfg_path.is_file():
-            return False
+            return venv_python, {}
 
-        raw = cfg_path.read_bytes().decode("utf-8", errors="replace")
-        lines = raw.splitlines(keepends=True)
-        python_name = "python.exe" if os.name == "nt" else "python"
-        changed = False
-        new_lines: list[str] = []
+        home_val: str | None = None
+        for line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = re.match(r"^\s*home\s*=\s*(.+?)\s*$", line)
+            if m:
+                home_val = m.group(1).strip()
+                break
 
-        for line in lines:
-            m = re.match(r"^(\s*home\s*=\s*)(.+?)(\r?\n?)$", line)
-            if m and not changed:
-                prefix, home_val, eol = m.group(1), m.group(2).strip(), m.group(3)
-                resolved = os.path.realpath(home_val)
-                if resolved != home_val and (Path(resolved) / python_name).is_file():
-                    new_lines.append(f"{prefix}{resolved}{eol}")
-                    changed = True
-                    _log(f"[irodori-setup] Repaired pyvenv.cfg home: {home_val} -> {resolved}")
-                    continue
-            new_lines.append(line)
+        if not home_val:
+            return venv_python, {}
 
-        if changed:
-            cfg_path.write_bytes("".join(new_lines).encode("utf-8"))
-        return changed
-    except Exception as exc:
-        _log(f"[irodori-setup] Warning: failed to repair pyvenv.cfg home: {exc}")
-        return False
+        resolved_home = home_val
+        try:
+            link_target = os.readlink(home_val)
+            if link_target.startswith("\\\\?\\"):
+                link_target = link_target[4:]
+            resolved_home = link_target
+        except OSError:
+            try:
+                resolved_home = os.path.realpath(home_val)
+            except OSError:
+                resolved_home = home_val
+
+        real_python = Path(resolved_home) / python_name
+        if real_python.is_file():
+            cur_path = os.environ.get("PATH", "")
+            new_path = f"{scripts_dir}{os.pathsep}{cur_path}" if cur_path else str(scripts_dir)
+            extra_env = {
+                "__PYVENV_LAUNCHER__": str(venv_python),
+                "VIRTUAL_ENV": str(venv_dir),
+                "PATH": new_path,
+            }
+            return real_python, extra_env
+    except Exception:
+        pass
+
+    return venv_python, {}
 
 
 def cleanup_irodori_server(install_dir: Path | None = None) -> None:
@@ -658,6 +666,5 @@ def install_irodori_server(
             raise RuntimeError(f"uv sync failed with exit code {rc}")
         elapsed = time.monotonic() - t0
         _log(f"[irodori-setup] uv sync completed in {elapsed:.1f}s")
-        repair_venv_home(server_dir, on_log=_log)
 
     return uv_exe.resolve(), server_dir.resolve()

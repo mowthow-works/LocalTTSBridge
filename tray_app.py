@@ -310,11 +310,7 @@ class BridgeServerController:
                 if installed is None:
                     return False
                 _uv_exe, server_dir = installed
-                try:
-                    irodori_setup.repair_venv_home(server_dir)
-                except Exception:
-                    pass
-                venv_python = server_dir / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+                python_exe, extra_env = irodori_setup.resolve_venv_python(server_dir)
                 log_path = server_dir.parent / "irodori_server.log"
                 log_handle = None
                 try:
@@ -323,15 +319,20 @@ class BridgeServerController:
                     log_handle = None
                 kwargs: dict[str, Any] = {
                     "cwd": str(server_dir),
+                    "stdin": subprocess.DEVNULL,
                     "stdout": log_handle if log_handle is not None else subprocess.DEVNULL,
                     "stderr": subprocess.STDOUT if log_handle is not None else subprocess.DEVNULL,
                 }
+                if extra_env:
+                    env = os.environ.copy()
+                    env.update(extra_env)
+                    kwargs["env"] = env
                 if os.name == "nt":
                     kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-                print(f"[tts-bridge] auto-starting Windows-native Irodori-TTS: {venv_python}", flush=True)
+                print(f"[tts-bridge] auto-starting Windows-native Irodori-TTS: {python_exe}", flush=True)
                 try:
                     proc = subprocess.Popen(
-                        [str(venv_python), "-m", "irodori_openai_tts"],
+                        [str(python_exe), "-m", "irodori_openai_tts"],
                         **kwargs,
                     )
                 except Exception as exc:
