@@ -314,6 +314,90 @@ class TestIrodoriSetup(unittest.TestCase):
             self.assertEqual(py_exe, venv_dir / scripts_name / py_name)
             self.assertEqual(extra_env, {})
 
+    def test_validate_irodori_voice_name(self) -> None:
+        self.assertEqual(irodori_setup.validate_irodori_voice_name("  secretary_v2-1 "), "secretary_v2-1")
+        for bad in ["", "   ", "日本語", "my voice", "a/b", "a\\b", "foo*bar", "none", "NO_REF", "null", "CON"]:
+            with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
+                irodori_setup.validate_irodori_voice_name(bad)
+
+    def test_save_irodori_voice_and_reflected_in_list(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertFalse(irodori_setup.irodori_voice_exists("announcer", install_dir=root))
+
+            saved = irodori_setup.save_irodori_voice("announcer", b"RIFFfakewav", install_dir=root)
+            self.assertTrue(saved.is_file())
+            self.assertEqual(saved.name, "announcer.wav")
+            self.assertTrue(irodori_setup.irodori_voice_exists("announcer", install_dir=root))
+
+            # Duplicate without overwrite raises FileExistsError
+            with self.assertRaises(FileExistsError):
+                irodori_setup.save_irodori_voice("announcer", b"RIFFnew", overwrite=False, install_dir=root)
+
+            # Overwrite succeeds
+            irodori_setup.save_irodori_voice("announcer", b"RIFFnew", overwrite=True, install_dir=root)
+            self.assertEqual(saved.read_bytes(), b"RIFFnew")
+
+            # Reflected immediately in list_irodori_voices (local fallback)
+            with mock.patch("urllib.request.urlopen", side_effect=OSError("offline")):
+                ids, src = irodori_setup.list_irodori_voices(install_dir=root)
+            self.assertEqual(src, "local")
+            self.assertIn("announcer", ids)
+
+    def test_build_ref_voice_take_config_forces_none_no_chunk_seed_and_unity_volume(self) -> None:
+        base = {
+            "backend": "voicevox",
+            "volume": 1.8,
+            "irodori": {
+                "url": "http://127.0.0.1:8088/v1/audio/speech",
+                "voice": "secretary",
+                "caption": "old",
+                "seed": 42,
+                "chunking_enabled": True,
+            },
+        }
+        take_cfg = tray_app.build_ref_voice_take_config(base, caption="落ち着いた男性の声", seed=123456)
+        self.assertEqual(take_cfg["backend"], "irodori")
+        self.assertEqual(take_cfg["volume"], 1.0)
+        self.assertEqual(take_cfg["irodori"]["voice"], "none")
+        self.assertEqual(take_cfg["irodori"]["caption"], "落ち着いた男性の声")
+        self.assertFalse(take_cfg["irodori"]["chunking_enabled"])
+        self.assertEqual(take_cfg["irodori"]["seed"], 123456)
+        # Base config must remain unmodified
+        self.assertEqual(base["irodori"]["voice"], "secretary")
+        self.assertEqual(base["irodori"]["seed"], 42)
+
+        # Verify actual payload sent by server.synthesize_audio includes seed & chunking_enabled=False
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(b"\x10\x00" * 50)
+        sample_wav = buf.getvalue()
+        captured: dict = {}
+
+        class _FakeResp:
+            def read(self) -> bytes:
+                return sample_wav
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        def _fake_open(req, timeout=60):
+            captured.update(json.loads(req.data.decode("utf-8")))
+            return _FakeResp()
+
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_open):
+            server.synthesize_audio(tray_app.DEFAULT_REF_VOICE_TEXT, take_cfg, output_format="wav")
+
+        self.assertEqual(captured["voice"], "none")
+        self.assertEqual(captured["irodori"]["seed"], 123456)
+        self.assertIs(captured["irodori"]["chunking_enabled"], False)
+
 
 if __name__ == "__main__":
     unittest.main()

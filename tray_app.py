@@ -15,14 +15,17 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import io
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
 import threading
 import time
 import urllib.request
+import wave
 import webbrowser
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -37,7 +40,13 @@ VOICEVOX_DOWNLOAD_URL = "https://voicevox.hiroshiba.jp/"
 COLAB_GUIDE_URL = "https://github.com/mowthow-works/LocalTTSBridge#実験google-colabl4--t4-gpuへの一時切替"
 SINGLE_INSTANCE_MUTEX_NAME = "Local\\LocalTTSBridge_SingleInstance"
 IRODORI_NONE_DISPLAY = "none（なし・caption のみ）"
-DEFAULT_TEST_TEXT = "こんにちは、テストです。"
+DEFAULT_TEST_TEXT = "こんにちは、音声テストです。私の声ははっきり聞こえていますか？今日は良い天気ですね。"
+DEFAULT_REF_VOICE_TEXT = (
+    "こんにちは、私は秘書のアシスタントです。"
+    "今日は12月6日、日曜日ですね。"
+    "明日の予定は午前10時から会議が1件入っています。"
+)
+REF_VOICE_TAKE_COUNT = 3
 
 
 def acquire_single_instance_mutex() -> int | None:
@@ -626,6 +635,411 @@ def stop_wav_playback() -> None:
             pass
 
 
+def build_ref_voice_take_config(
+    base_cfg: dict[str, Any],
+    *,
+    caption: str,
+    seed: int,
+) -> dict[str, Any]:
+    """Build a dedicated Irodori config for generating a single reference voice take.
+
+    Forces:
+      - backend = "irodori", volume = 1.0 (never bake user slider gain into reference WAV)
+      - voice = "none", chunking_enabled = False (keep consistent voice identity across 2-3 sentences)
+      - distinct per-take seed, trim_tail = True
+    """
+    cfg = json.loads(json.dumps(base_cfg))
+    cfg["backend"] = "irodori"
+    cfg["volume"] = 1.0
+    ir = cfg.setdefault("irodori", {})
+    ir.setdefault("url", "http://127.0.0.1:8088/v1/audio/speech")
+    ir.setdefault("health_url", "http://127.0.0.1:8088/health")
+    ir.setdefault("model", "irodori-tts")
+    ir["voice"] = "none"
+    ir["caption"] = caption.strip()
+    ir["chunking_enabled"] = False
+    ir["trim_tail"] = True
+    ir["seed"] = int(seed)
+    return cfg
+
+
+def _wav_duration_seconds(wav_bytes: bytes) -> float | None:
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            rate = wf.getframerate()
+            if rate > 0:
+                return wf.getnframes() / float(rate)
+    except Exception:
+        pass
+    return None
+
+
+def open_ref_voice_creator_dialog(
+    parent,
+    controller: BridgeServerController,
+    raw_cfg: dict[str, Any],
+    *,
+    on_saved=None,
+) -> None:
+    """Open modal dialog to generate, audition, and save a new Irodori reference voice WAV."""
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
+    dlg = tk.Toplevel(parent)
+    dlg.title("参照音声の作成 (Irodori-TTS)")
+    dlg.resizable(False, False)
+    dlg.transient(parent)
+    dlg.grab_set()
+
+    ico_candidates = [
+        server.get_app_dir() / "assets" / "icon.ico",
+        server.get_app_dir() / "_internal" / "assets" / "icon.ico",
+    ]
+    for ico in ico_candidates:
+        if ico.is_file():
+            try:
+                dlg.iconbitmap(str(ico))
+            except Exception:
+                pass
+            break
+
+    frm = ttk.Frame(dlg, padding=14)
+    frm.grid(row=0, column=0, sticky="nsew")
+    frm.columnconfigure(1, weight=1)
+
+    ttk.Label(
+        frm,
+        text="caption から新しい参照音声（複数テイク）を生成し、試聴して保存できます。",
+        font=("", 9, "bold"),
+        wraplength=500,
+        justify="left",
+    ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+    # Caption input (empty by default + clear example below)
+    ttk.Label(frm, text="作りたい声 (caption):").grid(row=1, column=0, sticky="nw", pady=4)
+    cap_text = tk.Text(frm, height=3, width=48, wrap="word", font=("", 9))
+    cap_text.grid(row=1, column=1, sticky="ew", pady=4, padx=(8, 0))
+    ttk.Label(
+        frm,
+        text="例: 落ち着いた低い男性の声。アナウンサーのように明瞭で丁寧な話し方。",
+        foreground="#555555",
+        wraplength=390,
+        justify="left",
+    ).grid(row=2, column=1, sticky="w", padx=(8, 0), pady=(0, 6))
+
+    # Material text input (2-3 sentences ~10s default, editable)
+    ttk.Label(frm, text="生成用素材文:").grid(row=3, column=0, sticky="nw", pady=4)
+    mat_text = tk.Text(frm, height=4, width=48, wrap="word", font=("", 9))
+    mat_text.insert("1.0", DEFAULT_REF_VOICE_TEXT)
+    mat_text.grid(row=3, column=1, sticky="ew", pady=4, padx=(8, 0))
+    ttk.Label(
+        frm,
+        text="目安: 2〜3文・10秒前後（短文では声が定まりにくいため、このままか長めの文を推奨）",
+        foreground="#555555",
+        wraplength=390,
+        justify="left",
+    ).grid(row=4, column=1, sticky="w", padx=(8, 0), pady=(0, 8))
+
+    # Generate controls
+    gen_row = ttk.Frame(frm)
+    gen_row.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+    gen_btn = ttk.Button(gen_row, text=f"{REF_VOICE_TAKE_COUNT} テイク生成", width=16)
+    cancel_btn = ttk.Button(gen_row, text="キャンセル", width=10, state="disabled")
+    status_var = tk.StringVar(value="caption を入力して「3 テイク生成」を押してください。")
+    gen_btn.pack(side="left")
+    cancel_btn.pack(side="left", padx=(6, 0))
+    ttk.Label(gen_row, textvariable=status_var, foreground="#444444", wraplength=320).pack(
+        side="left", padx=(10, 0)
+    )
+
+    # Takes list (3 takes)
+    takes_group = ttk.LabelFrame(frm, text="生成テイク（試聴して 1 つ選択）", padding=8)
+    takes_group.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(4, 8))
+    takes_group.columnconfigure(1, weight=1)
+
+    selected_take_var = tk.IntVar(value=-1)
+    takes_wav: list[bytes | None] = [None] * REF_VOICE_TAKE_COUNT
+    take_radios: list[ttk.Radiobutton] = []
+    take_info_vars: list[tk.StringVar] = []
+    take_play_btns: list[ttk.Button] = []
+
+    playing_state = {"active": False}
+    gen_state: dict[str, Any] = {"active": False, "caption": ""}
+    cancel_event = threading.Event()
+
+    def _play_take(idx: int) -> None:
+        wav_data = takes_wav[idx]
+        if not wav_data or playing_state["active"]:
+            return
+        playing_state["active"] = True
+        for b in take_play_btns:
+            b.configure(state="disabled")
+        status_var.set(f"テイク {idx + 1} を再生中...")
+
+        def _play_worker() -> None:
+            try:
+                play_wav_bytes(wav_data)
+                if dlg.winfo_exists():
+                    dlg.after(0, lambda: status_var.set(f"テイク {idx + 1} の再生完了"))
+            except Exception as exc:
+                err_msg = str(exc)
+                if dlg.winfo_exists():
+                    dlg.after(
+                        0,
+                        lambda: messagebox.showerror("試聴エラー", f"音声の再生に失敗しました:\n{err_msg}", parent=dlg),
+                    )
+            finally:
+                def _restore() -> None:
+                    playing_state["active"] = False
+                    if not dlg.winfo_exists():
+                        return
+                    for j, btn in enumerate(take_play_btns):
+                        btn.configure(state="normal" if takes_wav[j] is not None else "disabled")
+
+                if dlg.winfo_exists():
+                    dlg.after(0, _restore)
+
+        threading.Thread(target=_play_worker, name="RefVoiceAudition", daemon=True).start()
+
+    for i in range(REF_VOICE_TAKE_COUNT):
+        rb = ttk.Radiobutton(
+            takes_group,
+            text=f"テイク {i + 1}",
+            variable=selected_take_var,
+            value=i,
+            state="disabled",
+        )
+        rb.grid(row=i, column=0, sticky="w", pady=2)
+        info_v = tk.StringVar(value="未生成")
+        ttk.Label(takes_group, textvariable=info_v, foreground="#555555").grid(
+            row=i, column=1, sticky="w", padx=(10, 8), pady=2
+        )
+        pbtn = ttk.Button(
+            takes_group,
+            text="試聴",
+            width=8,
+            state="disabled",
+            command=lambda idx=i: _play_take(idx),
+        )
+        pbtn.grid(row=i, column=2, sticky="e", pady=2)
+        take_radios.append(rb)
+        take_info_vars.append(info_v)
+        take_play_btns.append(pbtn)
+
+    # Save row
+    save_group = ttk.LabelFrame(frm, text="選択したテイクを参照音声として保存", padding=8)
+    save_group.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+    save_group.columnconfigure(1, weight=1)
+
+    ttk.Label(save_group, text="名前:").grid(row=0, column=0, sticky="w", pady=2)
+    name_var = tk.StringVar(value="")
+    ttk.Entry(save_group, textvariable=name_var, width=28).grid(row=0, column=1, sticky="ew", padx=(8, 8), pady=2)
+    save_btn = ttk.Button(save_group, text="保存して反映", width=14, state="disabled")
+    save_btn.grid(row=0, column=2, sticky="e", pady=2)
+    ttk.Label(
+        save_group,
+        text="半角英数字・_・- のみ使用可（例: male_announcer）。voices フォルダへ WAV 保存します。",
+        foreground="#555555",
+    ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+    def _on_generate() -> None:
+        if gen_state["active"]:
+            return
+        caption = cap_text.get("1.0", "end-1c").strip()
+        if not caption:
+            messagebox.showwarning("入力エラー", "作りたい声の caption を入力してください。", parent=dlg)
+            return
+        material = mat_text.get("1.0", "end-1c").strip()
+        if not material:
+            messagebox.showwarning("入力エラー", "生成に使う素材文を入力してください。", parent=dlg)
+            return
+
+        check_cfg = build_ref_voice_take_config(raw_cfg, caption=caption, seed=1)
+        prereq_err = check_test_playback_prereq(check_cfg)
+        if prereq_err is not None:
+            messagebox.showwarning("生成できません", prereq_err, parent=dlg)
+            return
+
+        gen_state["active"] = True
+        gen_state["caption"] = caption
+        cancel_event.clear()
+        gen_btn.configure(state="disabled")
+        cancel_btn.configure(state="normal")
+        save_btn.configure(state="disabled")
+        selected_take_var.set(-1)
+        for i in range(REF_VOICE_TAKE_COUNT):
+            takes_wav[i] = None
+            take_radios[i].configure(state="disabled")
+            take_play_btns[i].configure(state="disabled")
+            take_info_vars[i].set("待機中...")
+        status_var.set("Irodori-TTS を確認中...")
+
+        # Pick distinct random seeds for take diversity
+        seeds = random.sample(range(1, 2**31 - 1), REF_VOICE_TAKE_COUNT)
+        ir_url = str(check_cfg.get("irodori", {}).get("url", "http://127.0.0.1:8088/v1/audio/speech"))
+        timeout_sec = float(check_cfg.get("irodori", {}).get("warmup_timeout_sec", 300))
+
+        def _worker() -> None:
+            try:
+                if irodori_setup.probe_irodori_health(ir_url, timeout=1.0) is None:
+                    if dlg.winfo_exists():
+                        dlg.after(
+                            0,
+                            lambda: status_var.set("Irodori-TTS サーバーを起動中...（最大 60 秒）"),
+                        )
+                    started = controller.ensure_irodori_running(check_cfg, wait_sec=60.0)
+                    if not started:
+                        raise RuntimeError(
+                            "Irodori-TTS サーバーを起動できませんでした。\n"
+                            "導入ウィザードで導入済みか、またはサーバーが起動しているか確認してください。"
+                        )
+
+                norm = None
+                if check_cfg.get("normalize_text", True):
+                    cfg_path = controller.config_path
+                    if cfg_path is None:
+                        cfg_path, _ = server.resolve_config_path(controller._explicit_config)
+                    dict_name = str(check_cfg.get("pronunciation_dict") or "pronunciation.json")
+                    dict_path = controller.pronunciation_path or server.resolve_pronunciation_path(
+                        dict_name, cfg_path
+                    )
+                    norm = TextNormalizer(dict_path)
+
+                for i, seed in enumerate(seeds):
+                    if cancel_event.is_set() or not dlg.winfo_exists():
+                        break
+                    if dlg.winfo_exists():
+                        dlg.after(
+                            0,
+                            lambda idx=i: (
+                                status_var.set(f"テイク {idx + 1}/{REF_VOICE_TAKE_COUNT} を生成中..."),
+                                take_info_vars[idx].set("生成中..."),
+                            ),
+                        )
+                    take_cfg = build_ref_voice_take_config(raw_cfg, caption=caption, seed=seed)
+                    wav_bytes = server.synthesize_audio(
+                        material,
+                        take_cfg,
+                        normalizer=norm,
+                        output_format="wav",
+                        timeout_override=timeout_sec,
+                        on_irodori_unavailable=lambda tc=take_cfg: controller.ensure_irodori_running(
+                            tc, wait_sec=60.0
+                        ),
+                    )
+                    dur = _wav_duration_seconds(wav_bytes)
+                    dur_label = f"生成完了（約 {dur:.1f} 秒 / seed={seed}）" if dur is not None else f"生成完了（seed={seed}）"
+
+                    def _on_take_ready(idx: int = i, data: bytes = wav_bytes, label: str = dur_label) -> None:
+                        if not dlg.winfo_exists():
+                            return
+                        takes_wav[idx] = data
+                        take_info_vars[idx].set(label)
+                        take_radios[idx].configure(state="normal")
+                        if not playing_state["active"]:
+                            take_play_btns[idx].configure(state="normal")
+                        if selected_take_var.get() < 0:
+                            selected_take_var.set(idx)
+                        save_btn.configure(state="normal")
+
+                    if dlg.winfo_exists():
+                        dlg.after(0, _on_take_ready)
+
+                def _on_done() -> None:
+                    gen_state["active"] = False
+                    if not dlg.winfo_exists():
+                        return
+                    gen_btn.configure(state="normal")
+                    cancel_btn.configure(state="disabled")
+                    if cancel_event.is_set():
+                        status_var.set("生成をキャンセルしました。")
+                    else:
+                        status_var.set("生成完了！各テイクを試聴し、気に入ったものを保存してください。")
+
+                if dlg.winfo_exists():
+                    dlg.after(0, _on_done)
+            except Exception as exc:
+                err_msg = str(exc)
+
+                def _on_err() -> None:
+                    gen_state["active"] = False
+                    if not dlg.winfo_exists():
+                        return
+                    gen_btn.configure(state="normal")
+                    cancel_btn.configure(state="disabled")
+                    status_var.set(f"エラー: {err_msg[:70]}")
+                    messagebox.showerror("生成エラー", f"参照音声の生成に失敗しました:\n{err_msg}", parent=dlg)
+
+                if dlg.winfo_exists():
+                    dlg.after(0, _on_err)
+
+        threading.Thread(target=_worker, name="RefVoiceGenerator", daemon=True).start()
+
+    def _on_cancel_gen() -> None:
+        cancel_event.set()
+        cancel_btn.configure(state="disabled")
+        status_var.set("現在のテイク完了後にキャンセルします...")
+
+    def _on_save_voice() -> None:
+        idx = selected_take_var.get()
+        if idx < 0 or idx >= REF_VOICE_TAKE_COUNT or takes_wav[idx] is None:
+            messagebox.showwarning("未選択", "保存するテイクを選択してください。", parent=dlg)
+            return
+        try:
+            vid = irodori_setup.validate_irodori_voice_name(name_var.get())
+        except ValueError as exc:
+            messagebox.showerror("名前のエラー", str(exc), parent=dlg)
+            return
+
+        overwrite = False
+        if irodori_setup.irodori_voice_exists(vid):
+            overwrite = messagebox.askyesno(
+                "上書き確認",
+                f"参照音声 '{vid}' は既に存在します。\n上書きしてもよろしいですか？",
+                parent=dlg,
+            )
+            if not overwrite:
+                return
+
+        try:
+            saved_path = irodori_setup.save_irodori_voice(
+                vid,
+                takes_wav[idx],  # type: ignore[arg-type]
+                overwrite=overwrite,
+            )
+        except Exception as exc:
+            messagebox.showerror("保存エラー", f"参照音声の保存に失敗しました:\n{exc}", parent=dlg)
+            return
+
+        stop_wav_playback()
+        saved_caption = cap_text.get("1.0", "end-1c").strip() or str(gen_state.get("caption", "")).strip()
+        if on_saved is not None:
+            on_saved(vid, saved_caption)
+        messagebox.showinfo(
+            "保存完了",
+            f"参照音声 '{vid}' を保存しました。\n({saved_path})\n\n"
+            "設定画面の参照音声と声質 (caption) に反映されています。",
+            parent=dlg,
+        )
+        dlg.destroy()
+
+    def _on_close() -> None:
+        cancel_event.set()
+        stop_wav_playback()
+        dlg.destroy()
+
+    gen_btn.configure(command=_on_generate)
+    cancel_btn.configure(command=_on_cancel_gen)
+    save_btn.configure(command=_on_save_voice)
+
+    close_row = ttk.Frame(frm)
+    close_row.grid(row=8, column=0, columnspan=2, sticky="e")
+    ttk.Button(close_row, text="閉じる", command=_on_close).pack(side="right")
+
+    dlg.protocol("WM_DELETE_WINDOW", _on_close)
+    dlg.wait_window()
+
+
 def open_settings_dialog(controller: BridgeServerController, on_saved=None) -> None:
     """Open the tkinter simple settings dialog."""
     import tkinter as tk
@@ -811,21 +1225,72 @@ def open_settings_dialog(controller: BridgeServerController, on_saved=None) -> N
 
     _update_ir_source_label(ir_voice_source, len(ir_voices))
 
-    def _reload_ir_voices() -> None:
+    def _reload_ir_voices(select_voice: str | None = None) -> None:
         ids, src = irodori_setup.list_irodori_voices(ir_url, api_key=ir_api_key)
-        cur_id = irodori_display_to_voice(ir_voice_var.get())
-        ir_voice_cb.configure(values=_build_voice_values(ids, cur_id))
+        target_id = select_voice if select_voice is not None else irodori_display_to_voice(ir_voice_var.get())
+        ir_voice_cb.configure(values=_build_voice_values(ids, target_id))
+        if select_voice is not None:
+            ir_voice_var.set(irodori_voice_to_display(select_voice))
         _update_ir_source_label(src, len(ids))
+        _sync_ir_none_warning()
+
+    def _open_ref_creator() -> None:
+        def _on_ref_saved(saved_vid: str, saved_caption: str) -> None:
+            _reload_ir_voices(select_voice=saved_vid)
+            if saved_caption:
+                ir_caption_text.delete("1.0", "end")
+                ir_caption_text.insert("1.0", saved_caption)
+
+        open_ref_voice_creator_dialog(
+            root,
+            controller,
+            raw_cfg,
+            on_saved=_on_ref_saved,
+        )
 
     ttk.Button(ir_voice_frame, text="再読込", command=_reload_ir_voices, width=7).pack(side="right", padx=(4, 0))
+    ttk.Button(ir_voice_frame, text="参照音声を作成...", command=_open_ref_creator).pack(side="right", padx=(4, 0))
     ttk.Label(ir_group, textvariable=ir_source_var, foreground="#555555").grid(
-        row=1, column=1, sticky="w", padx=(8, 0), pady=(0, 6)
+        row=1, column=1, sticky="w", padx=(8, 0), pady=(0, 4)
     )
 
-    ttk.Label(ir_group, text="声質 (caption):").grid(row=2, column=0, sticky="nw", pady=4)
+    ir_none_warn_label = ttk.Label(
+        ir_group,
+        text=(
+            "⚠ 参照音声が「なし」だと声質が不安定になり品質が大きく下がります。"
+            "「参照音声を作成...」から参照音声を作ることをおすすめします。"
+        ),
+        foreground="#b00020",
+        wraplength=390,
+        justify="left",
+    )
+
+    def _sync_ir_none_warning(*_args) -> None:
+        if irodori_display_to_voice(ir_voice_var.get()) == "none":
+            ir_none_warn_label.grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        else:
+            ir_none_warn_label.grid_remove()
+        root.update_idletasks()
+
+    ir_voice_cb.bind("<<ComboboxSelected>>", _sync_ir_none_warning)
+    ir_voice_var.trace_add("write", _sync_ir_none_warning)
+    _sync_ir_none_warning()
+
+    ttk.Label(ir_group, text="声質 (caption):").grid(row=3, column=0, sticky="nw", pady=4)
     ir_caption_text = tk.Text(ir_group, height=3, width=36, wrap="word", font=("", 9))
     ir_caption_text.insert("1.0", str(ir_cfg.get("caption", "")))
-    ir_caption_text.grid(row=2, column=1, sticky="ew", pady=4, padx=(8, 0))
+    ir_caption_text.grid(row=3, column=1, sticky="ew", pady=4, padx=(8, 0))
+
+    ttk.Label(
+        ir_group,
+        text=(
+            "※ 声の性別・年齢は参照音声で決まります。"
+            "caption は参照音声の範囲で、話し方の雰囲気を調整するためのものです。"
+        ),
+        foreground="#555555",
+        wraplength=390,
+        justify="left",
+    ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
     # --- Dynamic backend group switching ---
     def _sync_backend_groups(*_args) -> None:
