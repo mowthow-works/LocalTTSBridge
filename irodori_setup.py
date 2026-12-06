@@ -336,6 +336,69 @@ IRODORI_VOICE_EXTENSIONS = {
     ".pth",
 }
 
+IRODORI_VOICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+IRODORI_RESERVED_VOICE_IDS = {"none", "no_ref", "no-ref", "null", "text-only"}
+_WIN_RESERVED_DEVICE_NAMES = {
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+}
+
+
+def get_irodori_voices_dir(install_dir: Path | None = None) -> Path:
+    """Return <install_dir>/server/voices directory path."""
+    root = install_dir if install_dir is not None else get_irodori_install_dir()
+    return root / "server" / "voices"
+
+
+def validate_irodori_voice_name(name: str) -> str:
+    """Validate and normalize an Irodori reference voice ID (matching upstream VoiceRegistry)."""
+    cleaned = (name or "").strip()
+    if not cleaned:
+        raise ValueError("参照音声の名前を入力してください。")
+    if IRODORI_VOICE_ID_PATTERN.fullmatch(cleaned) is None:
+        raise ValueError(
+            "名前に使えるのは半角英数字・アンダースコア（_）・ハイフン（-）のみです。"
+        )
+    low = cleaned.lower()
+    if low in IRODORI_RESERVED_VOICE_IDS:
+        raise ValueError(f"'{cleaned}' は予約名のため使用できません。別の名前を指定してください。")
+    if low in _WIN_RESERVED_DEVICE_NAMES:
+        raise ValueError(f"'{cleaned}' は Windows の予約名のため使用できません。")
+    return cleaned
+
+
+def irodori_voice_exists(name: str, *, install_dir: Path | None = None) -> bool:
+    """Return True if a voice file with the given stem already exists in voices/."""
+    vid = validate_irodori_voice_name(name)
+    voices_dir = get_irodori_voices_dir(install_dir)
+    if not voices_dir.is_dir():
+        return False
+    for entry in voices_dir.iterdir():
+        if entry.is_file() and entry.stem.lower() == vid.lower() and entry.suffix.lower() in IRODORI_VOICE_EXTENSIONS:
+            return True
+    return (voices_dir / f"{vid}.wav").is_file()
+
+
+def save_irodori_voice(
+    name: str,
+    wav_bytes: bytes,
+    *,
+    overwrite: bool = False,
+    install_dir: Path | None = None,
+) -> Path:
+    """Save reference voice WAV bytes into <install_dir>/server/voices/<name>.wav."""
+    vid = validate_irodori_voice_name(name)
+    if not wav_bytes:
+        raise ValueError("保存する音声データが空です。")
+    voices_dir = get_irodori_voices_dir(install_dir)
+    target = voices_dir / f"{vid}.wav"
+    if not overwrite and irodori_voice_exists(vid, install_dir=install_dir):
+        raise FileExistsError(f"参照音声 '{vid}' は既に存在します。")
+    voices_dir.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(wav_bytes)
+    return target
+
 
 def list_irodori_voices(
     base_url: str = "http://127.0.0.1:8088",
@@ -407,6 +470,62 @@ def find_irodori_install(install_dir: Path | None = None) -> tuple[Path, Path] |
     if uv_exe.is_file() and server_dir.is_dir() and venv_python.is_file():
         return uv_exe.resolve(), server_dir.resolve()
     return None
+
+
+def resolve_venv_python(server_dir: Path) -> tuple[Path, dict[str, str]]:
+    """Resolve the real Python executable behind a uv .venv without invoking uv trampoline.
+
+    Reads .venv/pyvenv.cfg `home = ...` in read-only mode (never mutates pyvenv.cfg) and
+    resolves junctions via os.readlink() first (safe even under EnforceRedirectionTrust = 1,
+    where os.path.realpath() fails with WinError 448).
+    Returns (python_exe, extra_env). Falls back to (.venv/Scripts/python.exe, {}) on any issue.
+    """
+    venv_dir = server_dir / ".venv"
+    scripts_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+    python_name = "python.exe" if os.name == "nt" else "python"
+    venv_python = scripts_dir / python_name
+    cfg_path = venv_dir / "pyvenv.cfg"
+
+    try:
+        if not cfg_path.is_file():
+            return venv_python, {}
+
+        home_val: str | None = None
+        for line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = re.match(r"^\s*home\s*=\s*(.+?)\s*$", line)
+            if m:
+                home_val = m.group(1).strip()
+                break
+
+        if not home_val:
+            return venv_python, {}
+
+        resolved_home = home_val
+        try:
+            link_target = os.readlink(home_val)
+            if link_target.startswith("\\\\?\\"):
+                link_target = link_target[4:]
+            resolved_home = link_target
+        except OSError:
+            try:
+                resolved_home = os.path.realpath(home_val)
+            except OSError:
+                resolved_home = home_val
+
+        real_python = Path(resolved_home) / python_name
+        if real_python.is_file():
+            cur_path = os.environ.get("PATH", "")
+            new_path = f"{scripts_dir}{os.pathsep}{cur_path}" if cur_path else str(scripts_dir)
+            extra_env = {
+                "__PYVENV_LAUNCHER__": str(venv_python),
+                "VIRTUAL_ENV": str(venv_dir),
+                "PATH": new_path,
+            }
+            return real_python, extra_env
+    except Exception:
+        pass
+
+    return venv_python, {}
 
 
 def cleanup_irodori_server(install_dir: Path | None = None) -> None:

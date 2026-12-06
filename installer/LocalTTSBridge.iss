@@ -2,7 +2,7 @@
 ; Produces: dist\installer\LocalTTSBridge-Setup.exe
 
 #define MyAppName "LocalTTSBridge"
-#define MyAppVersion "0.3.0"
+#define MyAppVersion "0.3.1"
 #define MyAppPublisher "mowthow-works"
 #define MyAppURL "https://github.com/mowthow-works/LocalTTSBridge"
 #define MyAppExeName "LocalTTSBridge.exe"
@@ -51,7 +51,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""LocalTTSBridge TCP 8080"" dir=in action=allow protocol=TCP localport=8080 profile=private"; Flags: runhidden; Tasks: firewall; StatusMsg: "ファイアウォール規則を追加しています..."
-Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} を今すぐ起動する"; Flags: nowait postinstall skipifsilent
+Filename: "{win}\explorer.exe"; Parameters: """{app}\{#MyAppExeName}"""; Description: "{#MyAppName} を今すぐ起動する"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "taskkill"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden; RunOnceId: "KillLocalTTSBridge"

@@ -1,6 +1,6 @@
 # LocalTTSBridge
 
-![version](https://img.shields.io/badge/version-v0.3.0-blue)
+![version](https://img.shields.io/badge/version-v0.3.1-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
@@ -20,7 +20,7 @@ VOICEVOX などの音声合成は、それぞれ使い方がバラバラです�
 ## 主な特徴
 
 - **インストーラで簡単導入**: `LocalTTSBridge-Setup.exe` を実行するだけ。Python も WSL2 も不要で、Windows だけで完結します（管理者権限も不要）。
-- **タスクトレイ常駐＋簡易設定**: 緑色のスピーカーアイコンがトレイに常駐。右クリックから稼働確認・バックエンド別の設定（VOICEVOX 話者／自動起動／`run.exe`、Irodori 参照音声／声質 `caption`）・音量・ポート・LAN 公開の設定・保存前のテスト発話（試聴）・読み辞書の編集ができます。選択中バックエンドの固有項目のみ表示され、画面がすっきり保たれます。
+- **タスクトレイ常駐＋簡易設定**: 緑色のスピーカーアイコンがトレイに常駐。右クリックから稼働確認・バックエンド別の設定（VOICEVOX 話者／自動起動／`run.exe`、Irodori 参照音声選択＆新規作成／声質 `caption`）・音量・ポート・LAN 公開の設定・保存前のテスト発話（試聴）・読み辞書の編集ができます。選択中バックエンドの固有項目のみ表示され、画面がすっきり保たれます。
 - **VOICEVOX エンジンの自動起動**: VOICEVOX 本体・ポータブル版・エンジン単体版に対応。エンジンが未起動なら裏で自動起動し、途中でエンジンが落ちても次の読み上げリクエストで自動的に起こし直します（終了時に落とすのはブリッジ自身が起動したエンジンのみ）。
 - **マルチバックエンド切替**: `irodori`（Irodori-TTS-Server）/ `voicevox`（VOICEVOX Engine）/ `openai_compat` を簡易設定・`config.json`・環境変数・起動引数で差し替え可能。
 - **音量は全バックエンド共通**: 合成後の音声に音量を適用するため、どのエンジンでも簡易設定の音量スライダーが同じように効きます。
