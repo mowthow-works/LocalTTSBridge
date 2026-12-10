@@ -310,6 +310,14 @@ class TextNormalizer:
         s = re.sub(r"__([^_]+)__", r"\1", s)
         s = re.sub(r"(?m)^\s*#{1,6}\s+", "", s)
 
+        # 1.5. Strip lowercase ASCII emotion/stage tags (e.g. [happy], [soft_laugh], <whisper>, </whisper>)
+        # Restricted to [a-z_]{2,24} to avoid stripping legitimate markers such as [TODO], [0], or Japanese brackets.
+        s = re.sub(r"\[[a-z_]{2,24}\]", "", s)
+        s = re.sub(r"</?[a-z_]{2,24}>", "", s)
+        s = re.sub(r"[ \t]{2,}", " ", s).strip()
+        if not s:
+            return ""
+
         # 2. Fullwidth alphanumerics & basic numeric symbols -> ASCII
         s = s.translate(_FULLWIDTH_TRANS)
 

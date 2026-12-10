@@ -296,7 +296,7 @@ VOICEVOX を使う場合の最小構成は次の通りです（他のセクシ�
 
 ### `GET /health`
 
-ブリッジおよび接続先バックエンドの稼働状態と診断情報（`version`・`mp3_encoder`・`config_path`・`pronunciation_path` 等）を JSON で返します。エンコーダが未検出の場合は `mp3_encoder` が `null` になります。
+ブリッジおよび接続先バックエンドの稼働状態と診断情報（`version`・`mp3_encoder`・`config_path`・`pronunciation_path`・`capabilities` 等）を JSON で返します。エンコーダが未検出の場合は `mp3_encoder` が `null` になります。
 
 > **注意**: `/health` はローカル環境（`127.0.0.1` 等）での利用・トラブルシュートを前提とした診断エンドポイントです（応答にローカルの設定ファイルパスが含まれます）。
 
@@ -306,11 +306,38 @@ curl.exe -s http://127.0.0.1:8080/health
 
 ### `POST /tts`
 
-UTF-8 テキスト（`text/plain; charset=utf-8` または `application/json` の `{"text": "..."}`）を受け取り、`audio/mpeg`（16 kHz / mono / 64 kbps MP3）を返します。
+UTF-8 テキスト（`text/plain; charset=utf-8` または `application/json`）を受け取り、`audio/mpeg`（16 kHz / mono / 64 kbps MP3）を返します。
 
 ```
 curl.exe -s -X POST -H "Content-Type: text/plain; charset=utf-8" --data-binary "@test.txt" http://127.0.0.1:8080/tts -o out.mp3
 ```
+
+JSON 形式では以下の任意パラメータを指定できます（未指定時は `config.json` の既定値を使用し、従来クライアントと完全後方互換です）：
+
+```json
+{
+  "text": "こんにちは。",
+  "voice": "secretary",
+  "caption": "落ち着いた女性の声。",
+  "speaker": 3,
+  "priority": "reply",
+  "max_wait_sec": 30,
+  "client_id": "muse"
+}
+```
+
+- `voice` / `caption`（Irodori-TTS 向け、`voice` は OpenAI 互換にも対応）：未指定または空文字 `""` は `config.json` 既定値を使用。`"none"` を指定すると明示的に無効化（参照音声なし／caption なし）します。
+- `speaker`（VOICEVOX 向け）：リクエスト単位で話者 ID を上書きします（クエリ `?speaker=3` も可）。
+- `priority` / `max_wait_sec`：複数クライアント共有時の合成キュー優先度（`reply` ＞ `notice` ＞ `monologue`、未指定時は `reply`）。`monologue` は待機上限（既定 30 秒）超過で合成せず `HTTP 204 No Content`、`reply` / `notice` は待機上限（既定 120 秒）またはキュー上限超過で `HTTP 503` を返します。
+- 感情・演出タグ（`[happy]`, `<whisper>` 等の小文字英字＋アンダースコアタグ）は正規化時に自動除去されます。
+
+### `POST /tts/playback/acquire` / `renew` / `release`
+
+複数マスコット同時起動時にクライアント側の音声再生が重ならないようにするための再生ターン調停 API です。
+
+- `POST /tts/playback/acquire`：`{"client_id": "muse", "priority": "reply", "lease_sec": 15, "max_wait_sec": 30}` で再生リースを取得します（`monologue` 再生中に `reply` が来た場合のみバージイン可、`monologue` 待機超過時は `HTTP 204`、`reply` / `notice` 待機超過時は `HTTP 503` + `{"fallback_play": true}`）。
+- `POST /tts/playback/renew`：`{"lease_id": "...", "extend_sec": 10}` で再生中リースを延長し、`preempted` 状態を受け取ります（期限切れ・無効 ID は `HTTP 410`）。
+- `POST /tts/playback/release`：`{"lease_id": "..."}` で再生終了時にリースを即時解放します（冪等）。
 
 ---
 

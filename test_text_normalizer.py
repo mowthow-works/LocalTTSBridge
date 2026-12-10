@@ -95,6 +95,31 @@ class TestTextNormalizer(unittest.TestCase):
             os.utime(p, (st.st_atime + 2, st.st_mtime + 2))
             self.assertEqual(n.normalize("FOOBARテスト"), "フーバーカイテスト")
 
+    def test_emotion_tag_stripping_and_safe_exclusions(self) -> None:
+        # Lowercase ASCII + underscore tags are stripped
+        self.assertEqual(
+            self.norm.normalize("[happy] こんにちは [soft_laugh]"),
+            "こんにちは",
+        )
+        self.assertEqual(
+            self.norm.normalize("<whisper>ないしょの話</whisper>"),
+            "ないしょの話",
+        )
+        # Tag-only text normalizes to empty string
+        self.assertEqual(self.norm.normalize("[happy] <sigh>"), "")
+
+        # Uppercase markers, digits, and Japanese parenthetical expressions must NOT be stripped
+        res = self.norm.normalize("[TODO] 確認 [0] です(笑)")
+        self.assertIn("[", res)
+        self.assertIn("ぜろ", res)
+        self.assertIn("(笑)", res)
+
+        # Markdown links with lowercase label must still preserve link text
+        self.assertEqual(
+            self.norm.normalize("[docs](https://example.com)を見てね"),
+            "docsを見てね",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

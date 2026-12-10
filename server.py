@@ -16,16 +16,19 @@ from __future__ import annotations
 
 import argparse
 import array
+import heapq
 import io
 import json
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -36,6 +39,314 @@ from text_normalizer import TextNormalizer
 
 APP_VERSION = "0.3.1"
 APP_NAME = "LocalTTSBridge"
+
+PRIORITY_RANK: dict[str, int] = {
+    "reply": 0,
+    "notice": 1,
+    "monologue": 2,
+}
+DEFAULT_MONOLOGUE_MAX_WAIT_SEC = 30.0
+MAX_MONOLOGUE_WAIT_CAP_SEC = 60.0
+DEFAULT_PRIORITY_MAX_WAIT_SEC = 120.0
+MAX_PRIORITY_WAIT_CAP_SEC = 300.0
+DEFAULT_SYNTH_QUEUE_MAX_SIZE = 32
+DEFAULT_PLAYBACK_LEASE_SEC = 15.0
+MIN_PLAYBACK_LEASE_SEC = 1.0
+MAX_PLAYBACK_LEASE_SEC = 30.0
+DEFAULT_PREEMPT_GRACE_SEC = 1.0
+
+
+def clamp_wait_sec(priority: str, requested_wait_sec: float | None, *, monologue_default: float = DEFAULT_MONOLOGUE_MAX_WAIT_SEC, priority_default: float = DEFAULT_PRIORITY_MAX_WAIT_SEC) -> float:
+    """Resolve and cap wait timeout server-side (monologue<=60s, reply/notice<=300s)."""
+    prio = normalize_priority(priority)
+    cap = MAX_MONOLOGUE_WAIT_CAP_SEC if prio == "monologue" else MAX_PRIORITY_WAIT_CAP_SEC
+    if requested_wait_sec is not None and requested_wait_sec > 0:
+        return min(float(requested_wait_sec), cap)
+    default_val = monologue_default if prio == "monologue" else priority_default
+    return min(float(default_val), cap)
+
+
+def normalize_priority(raw: Any) -> str:
+    """Normalize priority label to 'reply' | 'notice' | 'monologue' (default 'reply')."""
+    if isinstance(raw, str):
+        val = raw.strip().lower()
+        if val in PRIORITY_RANK:
+            return val
+    return "reply"
+
+
+def _parse_optional_positive_float(raw: Any) -> float | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        val = float(raw)
+        if val > 0:
+            return val
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+class _QueueTicket:
+    __slots__ = ("priority", "rank", "seq", "cancelled")
+
+    def __init__(self, priority: str, rank: int, seq: int) -> None:
+        self.priority = priority
+        self.rank = rank
+        self.seq = seq
+        self.cancelled = False
+
+
+class SynthesisQueue:
+    """Priority-aware serial synthesis gate (reply > notice > monologue, FIFO within tier)."""
+
+    def __init__(
+        self,
+        *,
+        max_queue_size: int = DEFAULT_SYNTH_QUEUE_MAX_SIZE,
+        monologue_default_wait_sec: float = DEFAULT_MONOLOGUE_MAX_WAIT_SEC,
+        priority_default_wait_sec: float = DEFAULT_PRIORITY_MAX_WAIT_SEC,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._busy = False
+        self._seq = 0
+        self._waiters: list[tuple[int, int, _QueueTicket]] = []
+        self.max_queue_size = max(1, int(max_queue_size))
+        self.monologue_default_wait_sec = float(monologue_default_wait_sec)
+        self.priority_default_wait_sec = float(priority_default_wait_sec)
+
+    def _prune_cancelled_locked(self) -> None:
+        while self._waiters and self._waiters[0][2].cancelled:
+            heapq.heappop(self._waiters)
+
+    def _live_waiter_count_locked(self) -> int:
+        return sum(1 for _, _, t in self._waiters if not t.cancelled)
+
+    def acquire_slot(self, priority: str, max_wait_sec: float | None = None) -> tuple[bool, str]:
+        prio = normalize_priority(priority)
+        rank = PRIORITY_RANK[prio]
+        wait_limit = clamp_wait_sec(
+            prio,
+            max_wait_sec,
+            monologue_default=self.monologue_default_wait_sec,
+            priority_default=self.priority_default_wait_sec,
+        )
+
+        deadline = time.monotonic() + wait_limit
+
+        with self._cond:
+            self._prune_cancelled_locked()
+            if not self._busy and not self._waiters:
+                self._busy = True
+                return True, "ok"
+
+            if self._live_waiter_count_locked() >= self.max_queue_size:
+                return False, "queue_full"
+
+            self._seq += 1
+            ticket = _QueueTicket(prio, rank, self._seq)
+            heapq.heappush(self._waiters, (rank, ticket.seq, ticket))
+
+            while True:
+                self._prune_cancelled_locked()
+                if not self._busy and self._waiters and self._waiters[0][2] is ticket:
+                    heapq.heappop(self._waiters)
+                    self._busy = True
+                    return True, "ok"
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    ticket.cancelled = True
+                    self._prune_cancelled_locked()
+                    self._cond.notify_all()
+                    return False, "expired"
+
+                self._cond.wait(timeout=remaining)
+
+    def release_slot(self) -> None:
+        with self._cond:
+            self._busy = False
+            self._prune_cancelled_locked()
+            self._cond.notify_all()
+
+
+class PlaybackLeaseManager:
+    """Cross-process playback turn coordinator with TTL auto-reclaim and reply->monologue barge-in."""
+
+    def __init__(
+        self,
+        *,
+        default_lease_sec: float = DEFAULT_PLAYBACK_LEASE_SEC,
+        min_lease_sec: float = MIN_PLAYBACK_LEASE_SEC,
+        max_lease_sec: float = MAX_PLAYBACK_LEASE_SEC,
+        preempt_grace_sec: float = DEFAULT_PREEMPT_GRACE_SEC,
+        monologue_default_wait_sec: float = DEFAULT_MONOLOGUE_MAX_WAIT_SEC,
+        priority_default_wait_sec: float = DEFAULT_PRIORITY_MAX_WAIT_SEC,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._active: dict[str, Any] | None = None
+        self._seq = 0
+        self._waiters: list[tuple[int, int, _QueueTicket]] = []
+        self.default_lease_sec = float(default_lease_sec)
+        self.min_lease_sec = float(min_lease_sec)
+        self.max_lease_sec = float(max_lease_sec)
+        self.preempt_grace_sec = float(preempt_grace_sec)
+        self.monologue_default_wait_sec = float(monologue_default_wait_sec)
+        self.priority_default_wait_sec = float(priority_default_wait_sec)
+
+    def _clamp_lease_sec(self, raw: float | None) -> float:
+        val = self.default_lease_sec if raw is None else float(raw)
+        return max(self.min_lease_sec, min(self.max_lease_sec, val))
+
+    def _prune_cancelled_locked(self) -> None:
+        while self._waiters and self._waiters[0][2].cancelled:
+            heapq.heappop(self._waiters)
+
+    def _prune_expired_locked(self, now: float) -> None:
+        if self._active is None:
+            return
+        if now >= self._active["expires_at"]:
+            self._active = None
+            return
+        preempt_deadline = self._active.get("preempt_deadline")
+        if self._active.get("preempted") and preempt_deadline is not None and now >= preempt_deadline:
+            self._active = None
+
+    def _maybe_trigger_barge_in_locked(self, req_priority: str, now: float) -> None:
+        if (
+            req_priority == "reply"
+            and self._active is not None
+            and self._active["priority"] == "monologue"
+            and not self._active["preempted"]
+        ):
+            self._active["preempted"] = True
+            self._active["preempt_deadline"] = min(
+                self._active["expires_at"],
+                now + self.preempt_grace_sec,
+            )
+            self._cond.notify_all()
+
+    def _grant_locked(self, client_id: str, priority: str, lease_sec: float, now: float) -> dict[str, Any]:
+        lease_id = uuid.uuid4().hex
+        self._active = {
+            "lease_id": lease_id,
+            "client_id": client_id,
+            "priority": priority,
+            "expires_at": now + lease_sec,
+            "preempted": False,
+            "preempt_deadline": None,
+        }
+        return {
+            "ok": True,
+            "lease_id": lease_id,
+            "client_id": client_id,
+            "priority": priority,
+            "expires_in_sec": round(lease_sec, 3),
+            "preempted": False,
+        }
+
+    def acquire(
+        self,
+        *,
+        client_id: str = "default",
+        priority: str = "reply",
+        lease_sec: float | None = None,
+        max_wait_sec: float | None = None,
+    ) -> tuple[int, dict[str, Any] | None]:
+        prio = normalize_priority(priority)
+        rank = PRIORITY_RANK[prio]
+        clamped_lease = self._clamp_lease_sec(lease_sec)
+        wait_limit = clamp_wait_sec(
+            prio,
+            max_wait_sec,
+            monologue_default=self.monologue_default_wait_sec,
+            priority_default=self.priority_default_wait_sec,
+        )
+
+        deadline = time.monotonic() + wait_limit
+        clean_client = str(client_id or "default").strip() or "default"
+
+        with self._cond:
+            now = time.monotonic()
+            self._prune_expired_locked(now)
+            self._prune_cancelled_locked()
+            if self._active is None and not self._waiters:
+                return 200, self._grant_locked(clean_client, prio, clamped_lease, now)
+
+            self._maybe_trigger_barge_in_locked(prio, now)
+
+            self._seq += 1
+            ticket = _QueueTicket(prio, rank, self._seq)
+            heapq.heappush(self._waiters, (rank, ticket.seq, ticket))
+
+            while True:
+                now = time.monotonic()
+                self._prune_expired_locked(now)
+                self._prune_cancelled_locked()
+
+                if self._active is None and self._waiters and self._waiters[0][2] is ticket:
+                    heapq.heappop(self._waiters)
+                    return 200, self._grant_locked(clean_client, prio, clamped_lease, now)
+
+                self._maybe_trigger_barge_in_locked(prio, now)
+
+                remaining = deadline - now
+                if remaining <= 0:
+                    ticket.cancelled = True
+                    self._prune_cancelled_locked()
+                    self._cond.notify_all()
+                    if prio == "monologue":
+                        return 204, None
+                    return 503, {"error": "playback_busy_timeout", "fallback_play": True}
+
+                next_wake = remaining
+                if self._active is not None:
+                    active_until = self._active["expires_at"]
+                    p_dl = self._active.get("preempt_deadline")
+                    if self._active.get("preempted") and p_dl is not None:
+                        active_until = min(active_until, p_dl)
+                    next_wake = min(next_wake, max(0.005, active_until - now))
+
+                self._cond.wait(timeout=next_wake)
+
+    def renew(self, *, lease_id: str, extend_sec: float | None = None) -> tuple[int, dict[str, Any]]:
+        clamped_ext = self._clamp_lease_sec(extend_sec)
+        with self._cond:
+            now = time.monotonic()
+            self._prune_expired_locked(now)
+            if self._active is None or self._active["lease_id"] != lease_id:
+                return 410, {
+                    "ok": False,
+                    "preempted": True,
+                    "error": "lease_expired_or_invalid",
+                }
+            if self._active["preempted"]:
+                rem = max(0.0, (self._active.get("preempt_deadline") or now) - now)
+                return 200, {
+                    "ok": True,
+                    "lease_id": lease_id,
+                    "expires_in_sec": round(rem, 3),
+                    "preempted": True,
+                }
+            self._active["expires_at"] = now + clamped_ext
+            return 200, {
+                "ok": True,
+                "lease_id": lease_id,
+                "expires_in_sec": round(clamped_ext, 3),
+                "preempted": False,
+            }
+
+    def release(self, *, lease_id: str) -> tuple[int, dict[str, Any]]:
+        with self._cond:
+            now = time.monotonic()
+            self._prune_expired_locked(now)
+            if self._active is not None and self._active["lease_id"] == lease_id:
+                self._active = None
+                self._cond.notify_all()
+                return 200, {"ok": True, "released": True}
+            return 200, {"ok": True, "released": False}
 
 
 def get_app_dir() -> Path:
@@ -402,19 +713,41 @@ def synth_voicevox(text: str, cfg: dict[str, Any], speaker_override: int | None 
     return wav_to_mp3(wav_bytes, cfg.get("mp3", {}), volume=get_effective_volume(cfg))
 
 
+def _resolve_irodori_voice(cfg_voice: Any, voice_override: str | None) -> str:
+    """Resolve effective Irodori voice: empty/None -> config default; 'none' -> explicit 'none'."""
+    if voice_override is not None:
+        trimmed = voice_override.strip()
+        if trimmed:
+            return "none" if trimmed.lower() == "none" else trimmed
+    default_v = str(cfg_voice or "none").strip()
+    return default_v or "none"
+
+
+def _resolve_irodori_caption(cfg_caption: Any, caption_override: str | None) -> str:
+    """Resolve effective Irodori caption: empty/None -> config default; 'none' -> explicit clear."""
+    if caption_override is not None:
+        trimmed = caption_override.strip()
+        if trimmed:
+            return "" if trimmed.lower() == "none" else trimmed
+    return str(cfg_caption or "").strip()
+
+
 def _synth_irodori_raw_wav(
     text: str,
     cfg: dict[str, Any],
     timeout_override: float | None = None,
+    voice_override: str | None = None,
+    caption_override: str | None = None,
 ) -> bytes:
     ir = cfg["irodori"]
     url = ir["url"]
     timeout = float(timeout_override if timeout_override is not None else ir.get("timeout_sec", 60))
 
+    effective_voice = _resolve_irodori_voice(ir.get("voice", "none"), voice_override)
     payload: dict[str, Any] = {
         "model": ir.get("model", "irodori-tts"),
         "input": text,
-        "voice": ir.get("voice", "none"),
+        "voice": effective_voice,
         "response_format": "wav",
     }
     speed = ir.get("speed")
@@ -422,7 +755,7 @@ def _synth_irodori_raw_wav(
         payload["speed"] = float(speed)
 
     irodori_opts: dict[str, Any] = {}
-    caption = str(ir.get("caption") or "").strip()
+    caption = _resolve_irodori_caption(ir.get("caption"), caption_override)
     if caption:
         irodori_opts["caption"] = caption
     if ir.get("seed") is not None:
@@ -459,8 +792,16 @@ def synth_irodori(
     text: str,
     cfg: dict[str, Any],
     timeout_override: float | None = None,
+    voice_override: str | None = None,
+    caption_override: str | None = None,
 ) -> bytes:
-    wav_bytes = _synth_irodori_raw_wav(text, cfg, timeout_override=timeout_override)
+    wav_bytes = _synth_irodori_raw_wav(
+        text,
+        cfg,
+        timeout_override=timeout_override,
+        voice_override=voice_override,
+        caption_override=caption_override,
+    )
     return wav_to_mp3(wav_bytes, cfg.get("mp3", {}), volume=get_effective_volume(cfg))
 
 
@@ -490,14 +831,21 @@ def _decode_mp3_to_wav(mp3_bytes: bytes, app_dir: Path | None = None) -> bytes:
     return proc.stdout
 
 
-def synth_openai_compat(text: str, cfg: dict[str, Any], *, response_format: str = "mp3") -> bytes:
+def synth_openai_compat(
+    text: str,
+    cfg: dict[str, Any],
+    *,
+    response_format: str = "mp3",
+    voice_override: str | None = None,
+) -> bytes:
     oa = cfg["openai_compat"]
     url = oa["url"]
     timeout = float(oa.get("timeout_sec", 60))
+    effective_voice = _resolve_irodori_voice(oa.get("voice", "default"), voice_override)
     payload = {
         "model": oa.get("model", "irodori-tts"),
         "input": text,
-        "voice": oa.get("voice", "default"),
+        "voice": effective_voice,
         "response_format": response_format,
     }
     headers = {"Content-Type": "application/json"}
@@ -519,6 +867,8 @@ def synthesize_audio(
     *,
     normalizer: TextNormalizer | None = None,
     speaker_override: int | None = None,
+    voice_override: str | None = None,
+    caption_override: str | None = None,
     output_format: str = "mp3",
     timeout_override: float | None = None,
     on_voicevox_unavailable=None,
@@ -543,10 +893,22 @@ def synthesize_audio(
 
     if backend == "irodori":
         try:
-            raw_wav = _synth_irodori_raw_wav(synth_text, cfg, timeout_override=timeout_override)
+            raw_wav = _synth_irodori_raw_wav(
+                synth_text,
+                cfg,
+                timeout_override=timeout_override,
+                voice_override=voice_override,
+                caption_override=caption_override,
+            )
         except urllib.error.URLError:
             if on_irodori_unavailable is not None and on_irodori_unavailable():
-                raw_wav = _synth_irodori_raw_wav(synth_text, cfg, timeout_override=timeout_override)
+                raw_wav = _synth_irodori_raw_wav(
+                    synth_text,
+                    cfg,
+                    timeout_override=timeout_override,
+                    voice_override=voice_override,
+                    caption_override=caption_override,
+                )
             else:
                 raise
         if output_format == "wav":
@@ -556,14 +918,29 @@ def synthesize_audio(
     if backend == "openai_compat":
         if output_format == "wav":
             try:
-                data = synth_openai_compat(synth_text, cfg, response_format="wav")
+                data = synth_openai_compat(
+                    synth_text,
+                    cfg,
+                    response_format="wav",
+                    voice_override=voice_override,
+                )
                 if data[:4] == b"RIFF":
                     return apply_wav_gain(data, vol)
                 return apply_wav_gain(_decode_mp3_to_wav(data), vol)
             except Exception:
-                mp3_data = synth_openai_compat(synth_text, cfg, response_format="mp3")
+                mp3_data = synth_openai_compat(
+                    synth_text,
+                    cfg,
+                    response_format="mp3",
+                    voice_override=voice_override,
+                )
                 return apply_wav_gain(_decode_mp3_to_wav(mp3_data), vol)
-        return synth_openai_compat(synth_text, cfg, response_format="mp3")
+        return synth_openai_compat(
+            synth_text,
+            cfg,
+            response_format="mp3",
+            voice_override=voice_override,
+        )
 
     raise ValueError(f"unsupported backend: {backend}")
 
@@ -598,7 +975,12 @@ def make_handler(
     pronunciation_path: Path | None = None,
     on_voicevox_unavailable=None,
     on_irodori_unavailable=None,
+    synth_queue: SynthesisQueue | None = None,
+    lease_manager: PlaybackLeaseManager | None = None,
 ):
+    active_synth_queue = synth_queue if synth_queue is not None else SynthesisQueue()
+    active_lease_manager = lease_manager if lease_manager is not None else PlaybackLeaseManager()
+
     class TTSHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -610,6 +992,27 @@ def make_handler(
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(raw)
+
+        def _send_no_content(self) -> None:
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+        def _read_json_body(self) -> tuple[dict[str, Any] | None, str | None]:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > 65536:
+                return None, "invalid_content_length"
+            if length == 0:
+                return {}, None
+            raw_body = self.rfile.read(length)
+            try:
+                data = json.loads(raw_body.decode("utf-8"))
+                if not isinstance(data, dict):
+                    return None, "json_body_must_be_object"
+                return data, None
+            except Exception as exc:
+                return None, f"invalid_json: {exc}"
 
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
@@ -626,6 +1029,13 @@ def make_handler(
                 "mp3_encoder": encoder_name,
                 "config_path": str(config_path) if config_path is not None else None,
                 "pronunciation_path": str(pronunciation_path) if pronunciation_path is not None else None,
+                "capabilities": {
+                    "voice_override": True,
+                    "caption_override": True,
+                    "priority_queue": True,
+                    "playback_lease": True,
+                    "emotion_tag_strip": True,
+                },
             }
             if backend == "voicevox":
                 vv = cfg["voicevox"]
@@ -657,6 +1067,53 @@ def make_handler(
 
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
+
+            if parsed.path == "/tts/playback/acquire":
+                data, err = self._read_json_body()
+                if err is not None or data is None:
+                    self._send_json(400, {"error": err or "invalid_json"})
+                    return
+                code, res = active_lease_manager.acquire(
+                    client_id=str(data.get("client_id") or "default"),
+                    priority=normalize_priority(data.get("priority")),
+                    lease_sec=_parse_optional_positive_float(data.get("lease_sec")),
+                    max_wait_sec=_parse_optional_positive_float(data.get("max_wait_sec")),
+                )
+                if code == 204:
+                    self._send_no_content()
+                else:
+                    self._send_json(code, res or {})
+                return
+
+            if parsed.path == "/tts/playback/renew":
+                data, err = self._read_json_body()
+                if err is not None or data is None:
+                    self._send_json(400, {"error": err or "invalid_json"})
+                    return
+                lease_id = str(data.get("lease_id") or "").strip()
+                if not lease_id:
+                    self._send_json(400, {"error": "missing_lease_id"})
+                    return
+                code, res = active_lease_manager.renew(
+                    lease_id=lease_id,
+                    extend_sec=_parse_optional_positive_float(data.get("extend_sec")),
+                )
+                self._send_json(code, res)
+                return
+
+            if parsed.path == "/tts/playback/release":
+                data, err = self._read_json_body()
+                if err is not None or data is None:
+                    self._send_json(400, {"error": err or "invalid_json"})
+                    return
+                lease_id = str(data.get("lease_id") or "").strip()
+                if not lease_id:
+                    self._send_json(400, {"error": "missing_lease_id"})
+                    return
+                code, res = active_lease_manager.release(lease_id=lease_id)
+                self._send_json(code, res)
+                return
+
             if parsed.path != "/tts":
                 self._send_json(404, {"error": "not_found"})
                 return
@@ -669,19 +1126,49 @@ def make_handler(
             raw_body = self.rfile.read(length)
             ctype = (self.headers.get("Content-Type") or "").lower()
             speaker_override: int | None = None
+            voice_override: str | None = None
+            caption_override: str | None = None
+            priority: str = "reply"
+            max_wait_sec: float | None = None
+            client_id: str = "default"
+
             qs = urllib.parse.parse_qs(parsed.query)
             if "speaker" in qs:
                 try:
                     speaker_override = int(qs["speaker"][0])
                 except ValueError:
                     pass
+            if "voice" in qs:
+                voice_override = qs["voice"][0]
+            if "caption" in qs:
+                caption_override = qs["caption"][0]
+            if "priority" in qs:
+                priority = normalize_priority(qs["priority"][0])
+            if "max_wait_sec" in qs:
+                max_wait_sec = _parse_optional_positive_float(qs["max_wait_sec"][0])
+            if "client_id" in qs and qs["client_id"][0].strip():
+                client_id = qs["client_id"][0].strip()
 
             if "application/json" in ctype:
                 try:
                     data = json.loads(raw_body.decode("utf-8"))
+                    if not isinstance(data, dict):
+                        raise ValueError("JSON body must be an object")
                     text = str(data.get("text", "")).strip()
                     if "speaker" in data and data["speaker"] is not None:
                         speaker_override = int(data["speaker"])
+                    if "voice" in data and data["voice"] is not None:
+                        voice_override = str(data["voice"])
+                    if "caption" in data and data["caption"] is not None:
+                        caption_override = str(data["caption"])
+                    if "priority" in data and data["priority"] is not None:
+                        priority = normalize_priority(data["priority"])
+                    if "max_wait_sec" in data and data["max_wait_sec"] is not None:
+                        max_wait_sec = _parse_optional_positive_float(data["max_wait_sec"])
+                    if "client_id" in data and data["client_id"] is not None:
+                        cid = str(data["client_id"]).strip()
+                        if cid:
+                            client_id = cid
                 except Exception as exc:
                     self._send_json(400, {"error": f"invalid_json: {exc}"})
                     return
@@ -692,6 +1179,19 @@ def make_handler(
                 self._send_json(400, {"error": "empty_text"})
                 return
 
+            if normalizer is not None and cfg.get("normalize_text", True):
+                if not normalizer.normalize(text).strip():
+                    self._send_no_content()
+                    return
+
+            acquired, reason = active_synth_queue.acquire_slot(priority, max_wait_sec=max_wait_sec)
+            if not acquired:
+                if priority == "monologue" and reason == "expired":
+                    self._send_no_content()
+                else:
+                    self._send_json(503, {"error": f"queue_{reason}"})
+                return
+
             t0 = time.monotonic()
             backend = cfg.get("backend", "voicevox")
             try:
@@ -700,6 +1200,8 @@ def make_handler(
                     cfg,
                     normalizer=normalizer,
                     speaker_override=speaker_override,
+                    voice_override=voice_override,
+                    caption_override=caption_override,
                     output_format="mp3",
                     on_voicevox_unavailable=on_voicevox_unavailable,
                     on_irodori_unavailable=on_irodori_unavailable,
@@ -708,11 +1210,15 @@ def make_handler(
                 self.log_error("TTS error (%s): %s", backend, exc)
                 self._send_json(502, {"error": str(exc)})
                 return
+            finally:
+                active_synth_queue.release_slot()
 
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             self.log_message(
-                "TTS ok backend=%s chars=%d mp3_bytes=%d elapsed_ms=%d",
+                "TTS ok backend=%s client=%s priority=%s chars=%d mp3_bytes=%d elapsed_ms=%d",
                 backend,
+                client_id,
+                priority,
                 len(text),
                 len(mp3_bytes),
                 elapsed_ms,
