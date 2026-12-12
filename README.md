@@ -1,6 +1,6 @@
 # LocalTTSBridge
 
-![version](https://img.shields.io/badge/version-v0.3.1-blue)
+![version](https://img.shields.io/badge/version-v0.4.0-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
@@ -361,6 +361,7 @@ JSON 形式では以下の任意パラメータを指定できます（未指定
 | `test_server.py` | MP3 バイトレベル検証・ユーザー領域設定・`/health`・音量ゲインの単体テスト |
 | `irodori_setup.py` | Irodori-TTS Windows ネイティブ版の GPU/ドライバ/ディスク自動判定・スタンドアロン導入・自動起動ヘルパー |
 | `test_irodori_setup.py` | `irodori_setup.py`（GPU 判定・pyproject パッチ・ポート競合ガード）の単体テスト |
+| `test_tray_status.py` | トレイメニュー接続状態の即時反映・15秒監視（`TrayStatusMonitor`）の単体テスト |
 | `scripts/fetch_lame.ps1` | Windows 用 `bin/lame.exe`（LAME 3.100.1）の SHA256 検証付き取得スクリプト |
 | `THIRD_PARTY_LICENSES.txt` | 同梱・取得するサードパーティ製品（LAME、pystray、Pillow 等）のライセンス表記 |
 | `config.json` | ホスト・ポート・バックエンド・音量・声質・MP3 出力設定 |
