@@ -29,7 +29,7 @@ import wave
 import webbrowser
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import irodori_setup
 import server
@@ -47,6 +47,7 @@ DEFAULT_REF_VOICE_TEXT = (
     "明日の予定は午前10時から会議が1件入っています。"
 )
 REF_VOICE_TAKE_COUNT = 3
+TRAY_STATUS_POLL_INTERVAL_SEC = 15.0
 
 
 def acquire_single_instance_mutex() -> int | None:
@@ -166,6 +167,7 @@ class BridgeServerController:
         backend_override: str | None = None,
         speaker_override: int | None = None,
         no_warmup: bool = False,
+        on_status_change: Callable[[], None] | None = None,
     ) -> None:
         self._explicit_config = explicit_config
         self._host_override = host_override
@@ -177,6 +179,8 @@ class BridgeServerController:
         self._lock = threading.Lock()
         self._vv_start_lock = threading.Lock()
         self._irodori_start_lock = threading.Lock()
+        self._status_cb_lock = threading.Lock()
+        self._on_status_change: Callable[[], None] | None = on_status_change
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._vv_proc: subprocess.Popen | None = None
@@ -188,6 +192,20 @@ class BridgeServerController:
         self.pronunciation_path: Path | None = None
         self.cfg: dict[str, Any] = {}
         self.last_error: str | None = None
+
+    def set_on_status_change(self, callback: Callable[[], None] | None) -> None:
+        with self._status_cb_lock:
+            self._on_status_change = callback
+
+    def _notify_status_change(self) -> None:
+        with self._status_cb_lock:
+            cb = self._on_status_change
+        if cb is None:
+            return
+        try:
+            cb()
+        except Exception as exc:
+            print(f"[tts-bridge] status change callback error: {exc}", file=sys.stderr, flush=True)
 
     @property
     def is_voicevox_starting(self) -> bool:
@@ -214,6 +232,7 @@ class BridgeServerController:
         vv_url = str(vv_cfg.get("url", "http://127.0.0.1:50021"))
         with self._vv_start_lock:
             if probe_voicevox_speakers(vv_url, timeout=1.0) is not None:
+                self._notify_status_change()
                 return True
 
             with self._lock:
@@ -243,6 +262,7 @@ class BridgeServerController:
                 proc = existing
 
             self._vv_starting = True
+            self._notify_status_change()
             try:
                 deadline = time.monotonic() + wait_sec
                 while time.monotonic() < deadline:
@@ -260,6 +280,7 @@ class BridgeServerController:
                 return False
             finally:
                 self._vv_starting = False
+                self._notify_status_change()
 
     def _maybe_auto_start_voicevox(self, cfg: dict[str, Any]) -> None:
         """Kick off VOICEVOX auto-start asynchronously when the bridge starts."""
@@ -308,6 +329,7 @@ class BridgeServerController:
         with self._irodori_start_lock:
             # Port conflict guard: if /health is already responding (e.g. WSL2 instance), reuse it.
             if irodori_setup.probe_irodori_health(health_base, timeout=1.5) is not None:
+                self._notify_status_change()
                 return True
 
             with self._lock:
@@ -356,6 +378,7 @@ class BridgeServerController:
                 proc = existing
 
             self._irodori_starting = True
+            self._notify_status_change()
             try:
                 deadline = time.monotonic() + wait_sec
                 while time.monotonic() < deadline:
@@ -373,6 +396,7 @@ class BridgeServerController:
                 return False
             finally:
                 self._irodori_starting = False
+                self._notify_status_change()
 
     def _maybe_auto_start_irodori(self, cfg: dict[str, Any]) -> None:
         """Kick off Windows-native Irodori-TTS auto-start asynchronously when the bridge starts."""
@@ -477,11 +501,13 @@ class BridgeServerController:
                 )
                 self._maybe_auto_start_voicevox(cfg)
                 self._maybe_auto_start_irodori(cfg)
-                return True
+                started_ok = True
             except Exception as exc:
                 self.last_error = str(exc)
                 print(f"[tts-bridge] failed to start server: {exc}", file=sys.stderr, flush=True)
-                return False
+                started_ok = False
+        self._notify_status_change()
+        return started_ok
 
     def stop(self) -> None:
         with self._lock:
@@ -498,6 +524,7 @@ class BridgeServerController:
             thread.join(timeout=3.0)
         self._stop_managed_voicevox()
         self._stop_managed_irodori()
+        self._notify_status_change()
 
     def restart(self) -> bool:
         self.stop()
@@ -1731,19 +1758,192 @@ def open_irodori_wizard_dialog(
     root.mainloop()
 
 
+class TrayStatusMonitor:
+    """Background status tracker for system tray menu items.
+
+    - Caches backend health states so pystray menu text callbacks never block on HTTP I/O.
+    - Responds immediately to controller lifecycle events via trigger_refresh() (wake_event).
+    - Polls periodically (default 15s) to detect externally started/stopped TTS engines.
+    - Calls on_menu_update() only when the status snapshot changes (or force_update=True),
+      serialized under a lock and guarded against post-stop or callback exceptions.
+    """
+
+    def __init__(
+        self,
+        controller: BridgeServerController,
+        on_menu_update: Callable[[], None] | None = None,
+        *,
+        poll_interval_sec: float = TRAY_STATUS_POLL_INTERVAL_SEC,
+        probe_timeout_sec: float = 1.0,
+        probe_irodori: Callable[[str, float], dict[str, Any] | None] | None = None,
+        probe_voicevox: Callable[[str, float], list[tuple[int, str]] | None] | None = None,
+    ) -> None:
+        self._controller = controller
+        self._on_menu_update = on_menu_update
+        self._poll_interval_sec = max(0.05, float(poll_interval_sec))
+        self._probe_timeout_sec = max(0.1, float(probe_timeout_sec))
+        self._probe_irodori = probe_irodori or (
+            lambda url, timeout: irodori_setup.probe_irodori_health(url, timeout=timeout)
+        )
+        self._probe_voicevox = probe_voicevox or (
+            lambda url, timeout: probe_voicevox_speakers(url, timeout=timeout)
+        )
+
+        self._state_lock = threading.Lock()
+        self._update_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._force_update_pending = False
+        self._thread: threading.Thread | None = None
+
+        self._vv_state: str = "stopped"
+        self._ir_state: str = "stopped"
+        self._last_snapshot: tuple[str, str, str, str] | None = None
+
+    def set_menu_updater(self, on_menu_update: Callable[[], None] | None) -> None:
+        with self._update_lock:
+            self._on_menu_update = on_menu_update
+
+    def irodori_status_text(self) -> str:
+        if self._controller.is_irodori_starting:
+            return "Irodori-TTS: 起動中..."
+        with self._state_lock:
+            state = self._ir_state
+        if state == "starting":
+            return "Irodori-TTS: 起動中..."
+        if state == "ok":
+            return "Irodori-TTS: 接続OK"
+        return "Irodori-TTS: 未起動"
+
+    def voicevox_status_text(self) -> str:
+        if self._controller.is_voicevox_starting:
+            return "VOICEVOX: 起動中..."
+        with self._state_lock:
+            state = self._vv_state
+        if state == "starting":
+            return "VOICEVOX: 起動中..."
+        if state == "ok":
+            return "VOICEVOX: 接続OK"
+        return "VOICEVOX: 未起動"
+
+    def _evaluate_active_states(self) -> tuple[str, str, str, str]:
+        cfg = self._controller.cfg or {}
+        backend = str(cfg.get("backend", "voicevox"))
+        summary = self._controller.status_summary()
+
+        with self._state_lock:
+            vv_state = self._vv_state
+            ir_state = self._ir_state
+
+        if backend == "irodori":
+            if self._controller.is_irodori_starting:
+                ir_state = "starting"
+            else:
+                ir_url = str(cfg.get("irodori", {}).get("url", "http://127.0.0.1:8088/v1/audio/speech"))
+                health = self._probe_irodori(ir_url, self._probe_timeout_sec)
+                ir_state = "ok" if health is not None else "stopped"
+        elif backend == "voicevox":
+            if self._controller.is_voicevox_starting:
+                vv_state = "starting"
+            else:
+                vv_url = str(cfg.get("voicevox", {}).get("url", "http://127.0.0.1:50021"))
+                speakers = self._probe_voicevox(vv_url, self._probe_timeout_sec)
+                vv_state = "ok" if speakers is not None else "stopped"
+
+        return (summary, backend, vv_state, ir_state)
+
+    def _invoke_menu_update(self) -> bool:
+        with self._update_lock:
+            if self._stop_event.is_set():
+                return False
+            cb = self._on_menu_update
+            if cb is None:
+                return False
+            try:
+                cb()
+                return True
+            except Exception as exc:
+                print(f"[tts-bridge] tray menu update failed: {exc}", file=sys.stderr, flush=True)
+                return False
+
+    def refresh_once(self, *, force_update: bool = False) -> bool:
+        if self._stop_event.is_set():
+            return False
+        snapshot = self._evaluate_active_states()
+        if self._stop_event.is_set():
+            return False
+
+        with self._state_lock:
+            changed = snapshot != self._last_snapshot
+            self._vv_state = snapshot[2]
+            self._ir_state = snapshot[3]
+            self._last_snapshot = snapshot
+
+        if changed or force_update:
+            return self._invoke_menu_update()
+        return False
+
+    def trigger_refresh(self, *, force_update: bool = False) -> None:
+        if self._stop_event.is_set():
+            return
+        if force_update:
+            with self._state_lock:
+                self._force_update_pending = True
+        self._wake_event.set()
+
+    def start(self) -> None:
+        with self._state_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            t = threading.Thread(target=self._run_loop, name="TrayStatusMonitor", daemon=True)
+            self._thread = t
+            t.start()
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            # Clear wake_event BEFORE evaluating so any trigger_refresh() arriving
+            # mid-probe is preserved and triggers an immediate follow-up cycle.
+            self._wake_event.clear()
+            with self._state_lock:
+                force = self._force_update_pending
+                self._force_update_pending = False
+            try:
+                self.refresh_once(force_update=force)
+            except Exception as exc:
+                print(f"[tts-bridge] tray status monitor error: {exc}", file=sys.stderr, flush=True)
+            if self._stop_event.is_set():
+                break
+            self._wake_event.wait(timeout=self._poll_interval_sec)
+
+    def stop(self, timeout: float = 2.0) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+        with self._state_lock:
+            t = self._thread
+            self._thread = None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=timeout)
+
+
 def run_tray(controller: BridgeServerController) -> None:
     import pystray
 
+    monitor = TrayStatusMonitor(controller)
+    controller.set_on_status_change(monitor.trigger_refresh)
     controller.start()
     settings_lock = threading.Lock()
 
-    def _open_settings(icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+    def _open_settings(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
         if not settings_lock.acquire(blocking=False):
             return
 
         def _worker() -> None:
             try:
-                open_settings_dialog(controller, on_saved=lambda: icon.update_menu())
+                open_settings_dialog(
+                    controller,
+                    on_saved=lambda: monitor.trigger_refresh(force_update=True),
+                )
             finally:
                 settings_lock.release()
 
@@ -1760,46 +1960,43 @@ def run_tray(controller: BridgeServerController) -> None:
         else:
             webbrowser.open(target.as_uri())
 
-    def _toggle_server(icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+    def _toggle_server(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
         if controller.is_running:
             controller.stop()
         else:
             controller.start()
-        icon.update_menu()
+        monitor.trigger_refresh(force_update=True)
 
-    def _restart_server(icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+    def _restart_server(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
         controller.restart()
-        icon.update_menu()
+        monitor.trigger_refresh(force_update=True)
 
     def _quit(icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+        monitor.stop()
+        controller.set_on_status_change(None)
         controller.stop()
         icon.stop()
 
-    def _open_irodori_wizard(icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+    def _open_irodori_wizard(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
         if not settings_lock.acquire(blocking=False):
             return
 
         def _worker() -> None:
             try:
-                open_irodori_wizard_dialog(controller, on_installed=lambda: icon.update_menu())
+                open_irodori_wizard_dialog(
+                    controller,
+                    on_installed=lambda: monitor.trigger_refresh(force_update=True),
+                )
             finally:
                 settings_lock.release()
 
         threading.Thread(target=_worker, name="IrodoriWizardDialog", daemon=True).start()
 
     def _irodori_status_text(_item: pystray.MenuItem) -> str:
-        if controller.is_irodori_starting:
-            return "Irodori-TTS: 起動中..."
-        ir_url = str(controller.cfg.get("irodori", {}).get("url", "http://127.0.0.1:8088/v1/audio/speech"))
-        health = irodori_setup.probe_irodori_health(ir_url, timeout=1.0)
-        return "Irodori-TTS: 接続OK" if health is not None else "Irodori-TTS: 未起動"
+        return monitor.irodori_status_text()
 
     def _voicevox_status_text(_item: pystray.MenuItem) -> str:
-        if controller.is_voicevox_starting:
-            return "VOICEVOX: 起動中..."
-        vv_url = str(controller.cfg.get("voicevox", {}).get("url", "http://127.0.0.1:50021"))
-        speakers = probe_voicevox_speakers(vv_url, timeout=1.0)
-        return "VOICEVOX: 接続OK" if speakers is not None else "VOICEVOX: 未起動"
+        return monitor.voicevox_status_text()
 
     menu = pystray.Menu(
         pystray.MenuItem(lambda _i: controller.status_summary(), None, enabled=False),
@@ -1836,7 +2033,17 @@ def run_tray(controller: BridgeServerController) -> None:
         f"LocalTTSBridge v{server.APP_VERSION}",
         menu,
     )
-    icon.run()
+    monitor.set_menu_updater(icon.update_menu)
+
+    def _setup(tray_icon: pystray.Icon) -> None:
+        tray_icon.visible = True
+        monitor.start()
+
+    try:
+        icon.run(setup=_setup)
+    finally:
+        monitor.stop()
+        controller.set_on_status_change(None)
 
 
 def run_headless(controller: BridgeServerController) -> int:
