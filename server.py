@@ -37,7 +37,7 @@ from typing import Any
 from text_normalizer import TextNormalizer
 
 
-APP_VERSION = "0.3.1"
+APP_VERSION = "0.4.0"
 APP_NAME = "LocalTTSBridge"
 
 PRIORITY_RANK: dict[str, int] = {
